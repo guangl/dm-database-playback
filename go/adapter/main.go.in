@@ -1,0 +1,12 @@
+package main
+
+import (
+    "database/sql"
+    _ "DRIVER_MODULE"
+)
+
+// Version is supplied by the adapter build command.
+var Version string
+
+func Open(dsn string) (*sql.DB, error) { return sql.Open("dm", dsn) }
+func main() {}

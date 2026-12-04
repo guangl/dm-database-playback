@@ -1,0 +1,7 @@
+[book]
+title = "达梦 SQL 日志回放"
+language = "zh-CN"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/guangl/dm-database-playback"

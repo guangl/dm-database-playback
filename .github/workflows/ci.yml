@@ -1,0 +1,86 @@
+name: CI and Pages
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    name: Controller and replay tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install DuckDB CLI
+        run: |
+          mkdir -p "$RUNNER_TEMP/duckdb"
+          cd "$RUNNER_TEMP/duckdb"
+          curl -fsSL --retry 3 https://github.com/duckdb/duckdb/releases/download/v2.0.1/duckdb-cli-linux-amd64.tar.gz -o cli.tar.gz
+          echo 'b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  cli.tar.gz' | sha256sum -c -
+          tar -xzf cli.tar.gz
+          dirname "$(find "$PWD" -type f -name duckdb -print -quit)" >> "$GITHUB_PATH"
+      - name: Format, lint and test
+        run: |
+          rustup update stable --no-self-update
+          rustup component add --toolchain stable rustfmt clippy
+          cargo +stable fmt --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+          cargo +stable test --locked
+          cargo +stable run --locked -- --dameng-plugin-info
+
+  executors:
+    name: Build executor entry points
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - name: Compile executors
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y unixodbc-dev
+          cmake -S native -B target/native
+          cmake --build target/native
+          javac -d target java-jdbc/PlaybackJdbc.java
+          (cd go && go test ./... && go build -o ../target/playback-go .)
+          dotnet build csharp/Playback.csproj -c Release
+          node --check nodejs/worker.mjs
+          python3 -m py_compile python/worker.py
+
+  docs:
+    name: Build documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build mdBook
+        run: |
+          curl -fsSL --retry 3 https://github.com/rust-lang/mdBook/releases/download/v0.5.4/mdbook-v0.5.4-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/mdbook.tgz"
+          echo "5222beabd3e37dc5be0d18ff99b79058469354db5c220153a1b92db5ba12be89  $RUNNER_TEMP/mdbook.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/mdbook.tgz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/mdbook" build docs
+          cp replay.example.toml docs/book/
+      - uses: actions/upload-pages-artifact@v5
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: docs/book
+
+  deploy:
+    needs: [replay, executors, docs]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    steps:
+      - uses: actions/deploy-pages@v5
+        id: pages
