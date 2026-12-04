@@ -60,11 +60,11 @@ ODBC 使用系统驱动管理器和 `SQLDriverConnect`。DPI 使用 SDK 头文�
 
 ```sh
 # 安装 ODBC 开发头文件和驱动管理器后构建 ODBC
-cmake -S native -B target/native
+cmake -S executors/native -B target/native
 cmake --build target/native
 
 # 仅构建 DPI，使用与目标动态库兼容的达梦 SDK 头文件及 GCC 或 Clang
-cmake -S native -B target/dpi -DBUILD_ODBC=OFF -DBUILD_DPI=ON -DDPI_INCLUDE_DIR=/path/to/dm/include
+cmake -S executors/native -B target/dpi -DBUILD_ODBC=OFF -DBUILD_DPI=ON -DDPI_INCLUDE_DIR=/path/to/dm/include
 cmake --build target/dpi
 ```
 
@@ -82,12 +82,29 @@ driver_path = "/opt/dmdbms/bin/libdmdpi.so"
 Go 插件需要支持 `plugin` 的系统，以及与执行器一致的 Go 工具链、构建参数和共有依赖。以下命令在仓库根目录执行，驱动源目录需要包含 `go.mod`，且包在导入时向 `database/sql` 注册名称 `dm`。版本参数用于报告，请填写实际业务驱动版本。
 
 ```sh
-(cd go && go build -o ../target/playback-go .)
-sh go/adapter/build.sh /path/to/business/go-driver 1.0.0 target/dm-driver.so
-dotnet publish csharp/Playback.csproj -c Release -o target/playback-csharp
+(cd executors/go && go build -o ../../target/playback-go .)
+sh executors/go/adapter/build.sh /path/to/business/go-driver 1.0.0 target/dm-driver.so
+dotnet publish executors/csharp/Playback.csproj -c Release -o target/playback-csharp
 ```
 
 C# 使用 .NET 8。将 provider 及其托管、原生依赖按其发布目录部署；复杂依赖可提供与 provider 同名的 `.deps.json`。JDBC、Python 和 Node.js 的执行器源代码随控制端嵌入发布。
+
+## 控制端结构与扩展
+
+Rust 控制端使用 clap 解析命令行，Tokio 管理 DuckDB 和执行器子进程的异步管道。每次只发送一条 SQL，收到确认后再发送下一条。可以用 `RUST_LOG=playback=debug dm playback --config replay.toml` 查看执行器选择和驱动加载日志；控制端通过 stderr 写日志，stdout 保留命令结果。命令行参数错误退出码为 2，回放失败为 1。
+
+| 要修改的行为 | 代码位置 |
+| --- | --- |
+| CLI 参数、插件元数据 | `src/cli.rs` |
+| TOML 字段和相对路径 | `src/config.rs` |
+| DuckDB 排序、读取、输入校验 | `src/source.rs` |
+| 回放顺序和已确认计数 | `src/replay.rs` |
+| 执行器启动命令、环境变量、会话协议 | `src/executor/{launch,environment,session}.rs` |
+| 业务驱动的加载与调用 | `executors/<interface>/` |
+
+新增接口时，在 `executors/<interface>/` 实现驱动加载和执行循环。在 `config::Interface` 中注册配置值后，`--list-interfaces` 会自动列出它。在 `launch.rs` 的枚举匹配中配置启动方式；特殊连接参数集中放入 `environment.rs`。
+
+执行器连接成功后向 stdout 写一行 `READY <驱动信息>`。此后每读入一行十六进制编码的 UTF-8 SQL，就执行一次，成功后写一行 `OK` 并刷新输出。错误诊断写入 stderr 并以非零状态退出；正常读到 EOF 后释放连接。接入后，在 `tests/executor.rs` 验证配置分派，在 `tests/coverage/` 加入执行器的回放与覆盖率检查。
 
 ## 开发验证
 

@@ -19,7 +19,7 @@ with tempfile.TemporaryDirectory() as tmp:
     profiles = base / "profiles"
     profiles.mkdir()
     worker = base / "worker"
-    go("build", "-cover", "-o", worker, ".", cwd=root / "go")
+    go("build", "-cover", "-o", worker, ".", cwd=root / "executors" / "go")
     env = {"GOCOVERDIR": str(profiles), "PLAYBACK_CONNECTION": ":memory:"}
     plugin = base / "driver.so"
     env["PLAYBACK_DRIVER"] = str(plugin)
@@ -53,7 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
     run([worker], env=env, raw="61", error="EOF")
     run([worker], ["bad SQL"], env, error="syntax")
     report = base / "go.out"
-    go("tool", "covdata", "textfmt", "-i", profiles, "-o", report, cwd=root / "go")
+    go("tool", "covdata", "textfmt", "-i", profiles, "-o", report, cwd=root / "executors" / "go")
     subprocess.run(
         [sys.executable, "tests/coverage/check.py", "go", report], check=True
     )

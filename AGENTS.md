@@ -18,7 +18,7 @@ Package the controller as a standalone `playback` executable. Handle `--dameng-p
 
 ## Project Structure
 
-The Rust controller lives in `src/`. Executors live in `java-jdbc/`, `go/`, `python/`, `dpi/`, `odbc/`, `csharp/`, and `nodejs/`. DPI and ODBC are C programs sharing the input protocol and build instructions in `native/`. Keep the top-level README and configuration example aligned with executor changes. End-to-end tests live in `tests/`.
+The Rust controller lives in `src/`. Follow one replay through `cli.rs`, `replay.rs`, `source.rs`, and `executor/session.rs`. Language-specific code lives in `executors/<interface>/`; the C executors share `executors/native/`. To add an interface, register it in `config::Interface`, build its command in `executor/launch.rs`, and extend `executor/environment.rs` for driver-specific configuration. Exercise its dispatch and protocol through the CLI. Include it in coverage CI and document its runtime requirements.
 
 ## Loading Business Drivers
 

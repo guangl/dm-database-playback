@@ -1,0 +1,60 @@
+mod common;
+use common::{fixture, replay};
+use std::{fs, process::Command};
+
+#[test]
+fn rust_is_controller_only() {
+    let binary = env!("CARGO_BIN_EXE_playback");
+    let list = Command::new(binary)
+        .arg("--list-interfaces")
+        .output()
+        .unwrap();
+    let interfaces = String::from_utf8(list.stdout).unwrap();
+    assert_eq!(interfaces.split_whitespace().count(), 7);
+    assert!(!interfaces.split_whitespace().any(|i| i == "rust"));
+    let dir = fixture("create table events(seq int, sql varchar)");
+    let file = dir.path().join("run.toml");
+    let config = fs::read_to_string(&file)
+        .unwrap()
+        .replace("interface = \"python\"", "interface = \"rust\"");
+    fs::write(file, config).unwrap();
+    assert!(!replay(dir.path()).status.success());
+}
+
+#[test]
+fn standalone_cli_metadata_and_usage() {
+    for (flag, expected, success) in [
+        ("--help", "--config <FILE>", true),
+        ("--version", env!("CARGO_PKG_VERSION"), true),
+        ("--dameng-plugin-info", "@guangl/playback", true),
+        ("--invalid", "Usage: playback", false),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_playback"))
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), success);
+        let message = if success { out.stdout } else { out.stderr };
+        assert!(
+            String::from_utf8_lossy(&message).contains(expected),
+            "{flag}: {}",
+            String::from_utf8_lossy(&message)
+        );
+    }
+}
+
+#[test]
+fn clap_rejects_missing_and_conflicting_actions() {
+    for args in [
+        &[][..],
+        &["--list-interfaces", "--config", "absent.toml"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_playback"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("Usage: playback"));
+    }
+}
