@@ -1,0 +1,50 @@
+name: Coverage
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  executor:
+    name: Coverage 95% (${{ matrix.executor }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        executor: [jdbc, go, python, nodejs, csharp, native]
+    steps:
+      - uses: actions/checkout@v7
+      - if: matrix.executor == 'jdbc'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - if: matrix.executor == 'nodejs'
+        uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - if: matrix.executor == 'go'
+        uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - if: matrix.executor == 'csharp'
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 8.0.x
+      - if: matrix.executor == 'csharp'
+        run: dotnet tool install --global dotnet-coverage --version '17.14.*'
+      - if: matrix.executor == 'python'
+        run: python3 -m pip install 'coverage>=7,<8'
+      - if: matrix.executor == 'native'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang llvm unixodbc-dev libsqliteodbc libsqlite3-dev
+          PATH="/usr/lib/llvm-18/bin:$PATH" python3 tests/coverage/native.py
+      - if: matrix.executor == 'go'
+        run: python3 tests/coverage/go.py
+      - if: matrix.executor != 'go' && matrix.executor != 'native'
+        run: bash tests/coverage/managed.sh "${{ matrix.executor }}"
