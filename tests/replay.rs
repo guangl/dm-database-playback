@@ -120,7 +120,7 @@ fn logger_keeps_status_and_sql_on_separate_channels() {
 fn parquet_bindings_follow_session_statement_and_execution_order() {
     let dir = fixture(
         r#"
-        create table events as select * from (values
+        create table events as select 'tx' as trx_id, * from (values
         (1,'a','s', 'DDL','create table t(k,n,v,b,z)'),
         (2,'a','s', NULL,$$PARAMS(SEQNO, TYPE, DATA)={(1, VARCHAR, 'O''Brien, ) 中文'), (0, INTEGER, 37), (2,BLOB,0x00FF), (3, VARCHAR, NULL)}$$),
         (3,'b','s', NULL,$$PARAMS(SEQNO, TYPE, DATA)={(0,DEC,1.25),(1,VARCHAR,''),(2,BLOB,0x),(3,VARCHAR,'NULL')}$$),
@@ -155,7 +155,7 @@ fn parquet_bindings_follow_session_statement_and_execution_order() {
 fn missing_file_local_binding_stops_before_executing_the_row() {
     let dir = fixture(
         r#"
-        create table events as select * from (values
+        create table events as select 123 as trx_id, * from (values
         (1,'one','s','t', 'create table result(n)'),
         (2,'one','s','t', 'PARAMS(SEQNO, TYPE, DATA)={(0, INT, 5)}'),
         (3,'one','s','t', 'insert into result values(?)'),
@@ -178,4 +178,51 @@ fn missing_file_local_binding_stops_before_executing_the_row() {
         err.contains("input row 4, 2 acknowledged") && err.contains("missing PARAMS"),
         "{err}"
     );
+}
+
+#[test]
+fn interleaved_transactions_and_endpoints_use_their_own_bindings() {
+    let dir = fixture(
+        r#"
+        create table events as select 'session' sess_id, 'stmt' statement, * from (values
+        (1,0,10,'create table observed(v integer)'),
+        (2,0,10,'PARAMS(SEQNO, TYPE, DATA)={(0, INTEGER, 110)}'),
+        (3,0,20,'PARAMS(SEQNO, TYPE, DATA)={(0, INTEGER, 120)}'),
+        (4,1,10,'PARAMS(SEQNO, TYPE, DATA)={(0, INTEGER, 210)}'),
+        (5,0,10,'insert into observed values(?)'),
+        (6,1,10,'insert into observed values(?)'),
+        (7,0,20,'insert into observed values(?)'),
+        (8,0,10,'insert into observed values(?)'),
+        (9,0,30,'insert into observed values(?)')
+        ) t(seq,ep,trx_id,sql)
+    "#,
+    );
+    let out = replay(dir.path());
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("input row 9, 5 acknowledged") && err.contains("missing PARAMS"),
+        "{err}"
+    );
+    let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-c", "import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute('select v from observed order by rowid').fetchall())"])
+        .arg(dir.path().join("out.db")).output().unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        String::from_utf8(result.stdout).unwrap().trim(),
+        "[(110,), (210,), (120,), (110,)]"
+    );
+}
+
+#[test]
+fn requires_transaction_id_for_parameterized_input() {
+    for sql in ["PARAMS(SEQNO, TYPE, DATA)={(0, INT, 42)}", "select ?"] {
+        let dir = fixture(&format!(
+            "create table events as select 1 seq, 's' sess_id, 'stmt' statement, '{sql}' sql"
+        ));
+        let out = replay(dir.path());
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("binding key needs trx_id"));
+        assert!(!dir.path().join("out.db").exists());
+    }
 }

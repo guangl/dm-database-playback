@@ -45,10 +45,10 @@ impl Source {
         // DuckDB resolves a missing unqualified name in the outer query. This
         // keeps SQL-only tables readable and projects only the fields we use.
         Ok(format!(
-            "SELECT payload FROM (SELECT NULL::VARCHAR AS sess_id, NULL::VARCHAR AS statement, NULL::VARCHAR AS tag) defaults,
+            "SELECT payload FROM (SELECT NULL::VARCHAR AS sess_id, NULL::VARCHAR AS statement, NULL::VARCHAR AS trx_id, NULL::VARCHAR AS ep, NULL::VARCHAR AS tag) defaults,
              LATERAL (SELECT row({order}) AS sort_key,
-                json_object('sql', src.{sql}, 'tag', tag, 'sess', sess_id::VARCHAR,
-                            'stmt', statement::VARCHAR, 'scope', {scope}) AS payload FROM {table} AS src) records
+                json_object('sql', src.{sql}, 'tag', tag, 'sess_id', sess_id::VARCHAR, 'trx_id', trx_id::VARCHAR, 'ep', ep::VARCHAR,
+                            'statement', statement::VARCHAR, 'scope', {scope}) AS payload FROM {table} AS src) records
              ORDER BY sort_key"
         ))
     }

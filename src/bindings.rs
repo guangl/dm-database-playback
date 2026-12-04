@@ -8,9 +8,33 @@ use std::{collections::HashMap, fmt::Write};
 pub struct Record {
     pub sql: Option<String>,
     pub tag: Option<String>,
-    pub sess: Option<String>,
-    pub stmt: Option<String>,
-    pub scope: Option<String>,
+    #[serde(flatten)]
+    key: BindingKey,
+}
+
+#[derive(Deserialize, Hash, PartialEq, Eq)]
+struct BindingKey {
+    scope: Option<String>,
+    ep: Option<String>,
+    sess_id: Option<String>,
+    trx_id: Option<String>,
+    statement: Option<String>,
+}
+
+impl BindingKey {
+    fn validate(&self) -> Result<()> {
+        for (name, value) in [
+            ("sess_id", &self.sess_id),
+            ("trx_id", &self.trx_id),
+            ("statement", &self.statement),
+        ] {
+            ensure!(
+                value.as_deref().is_some_and(|s| !s.trim().is_empty()),
+                "binding key needs {name}"
+            );
+        }
+        Ok(())
+    }
 }
 
 struct Parameter {
@@ -212,7 +236,7 @@ fn next_marker(
 }
 
 #[derive(Default)]
-pub struct Bindings(HashMap<(Option<String>, String, String), Vec<Parameter>>);
+pub struct Bindings(HashMap<BindingKey, Vec<Parameter>>);
 
 impl Bindings {
     pub fn frame(&mut self, row: Record, interface: Interface) -> Result<Option<String>> {
@@ -220,27 +244,29 @@ impl Bindings {
             .sql
             .filter(|s| !s.is_empty())
             .context("invalid or null SQL")?;
-        let key = row
-            .sess
-            .zip(row.stmt)
-            .filter(|(session, statement)| !session.is_empty() && !statement.is_empty())
-            .map(|(s, t)| (row.scope, s, t));
+        let key = row.key;
         if row.tag.as_deref().unwrap_or("").is_empty() && sql.trim_start().starts_with("PARAMS(") {
-            self.0.insert(
-                key.context("PARAMS needs sess_id and statement")?,
-                parse(sql.trim())?,
-            );
+            key.validate()?;
+            self.0.insert(key, parse(sql.trim())?);
             return Ok(None);
         }
-        let params = key.as_ref().and_then(|key| self.0.get(key));
+        let mut cursor = 0;
+        let Some(first_marker) = next_marker(&sql, &mut cursor)? else {
+            return Ok(Some(hex(sql.as_bytes())));
+        };
+        key.validate()?;
+        let params = self
+            .0
+            .get(&key)
+            .context("missing PARAMS for this file, ep, sess_id, trx_id and statement")?;
         let mut query = String::new();
         let mut arguments = String::new();
         let mut seen = 0;
         let mut highest = 0;
         let mut numbered = None;
         let mut start = 0;
-        let mut cursor = 0;
-        while let Some((range, ordinal)) = next_marker(&sql, &mut cursor)? {
+        let mut marker = Some(first_marker);
+        while let Some((range, ordinal)) = marker {
             let index = ordinal.unwrap_or(seen);
             let colon = ordinal.is_some();
             ensure!(
@@ -250,7 +276,7 @@ impl Bindings {
                 "mixed placeholder styles"
             );
             let p = params
-                .and_then(|ps| ps.get(index))
+                .get(index)
                 .context("missing PARAMS for SQL placeholder")?;
             query.push_str(&sql[start..range.start]);
             start = range.end;
@@ -269,12 +295,10 @@ impl Bindings {
             }
             arguments.push('\t');
             arguments.push_str(&p.frame);
-        }
-        if seen == 0 {
-            return Ok(Some(hex(sql.as_bytes())));
+            marker = next_marker(&sql, &mut cursor)?;
         }
         ensure!(
-            params.is_some_and(|ps| ps.len() == highest),
+            params.len() == highest,
             "PARAMS count differs from placeholder count"
         );
         query.push_str(&sql[start..]);
@@ -290,9 +314,13 @@ mod tests {
         Record {
             sql: Some(sql.into()),
             tag: None,
-            sess: Some("a".into()),
-            stmt: Some("s".into()),
-            scope: Some(scope.into()),
+            key: BindingKey {
+                sess_id: Some("a".into()),
+                trx_id: Some("1".into()),
+                statement: Some("s".into()),
+                ep: None,
+                scope: Some(scope.into()),
+            },
         }
     }
 
