@@ -8,7 +8,7 @@ python)
     export COVERAGE_FILE="$out/.coverage" PLAYBACK_MODULE=business_driver
     export PLAYBACK_DRIVER="$out" PLAYBACK_CONNECTION='{"database":":memory:"}'
     echo 'from sqlite3 import connect' > "$out/business_driver.py"
-    "${protocol[@]}" python3 -m coverage run executors/python/worker.py
+    "${protocol[@]}" python3 -m coverage run --append executors/python/worker.py
     python3 -m coverage report --include='*/python/*.py' --fail-under=95 --precision=4
     ;;
 nodejs)

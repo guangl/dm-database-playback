@@ -13,7 +13,22 @@ Console.WriteLine($"READY {assembly.GetName().Name} {assembly.GetName().Version}
 while (Console.ReadLine() is string line)
 {
     using var command = connection.CreateCommand();
-    command.CommandText = Encoding.UTF8.GetString(Convert.FromHexString(line));
+    var fields = line.Split('\t');
+    command.CommandText = Encoding.UTF8.GetString(Convert.FromHexString(fields[0]));
+    for (int i = 1; i < fields.Length; i++)
+    {
+        var field = fields[i];
+        var parameter = command.CreateParameter();
+        parameter.ParameterName = $":p{i}";
+        parameter.Value = field switch
+        {
+            "N" => DBNull.Value,
+            ['S', ..] => Encoding.UTF8.GetString(Convert.FromHexString(field[1..])),
+            ['B', ..] => Convert.FromHexString(field[1..]),
+            _ => throw new InvalidDataException("invalid parameter frame")
+        };
+        command.Parameters.Add(parameter);
+    }
     command.ExecuteNonQuery();
     Console.WriteLine("OK");
 }

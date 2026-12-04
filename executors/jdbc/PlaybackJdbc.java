@@ -16,9 +16,28 @@ class PlaybackJdbc {
             System.out.println("READY " + meta.getDriverName() + " " + meta.getDriverVersion() + " " + System.getenv("PLAYBACK_DRIVER"));
             String line;
             while ((line = in.readLine()) != null) {
-                String sql = new String(HexFormat.of().parseHex(line), StandardCharsets.UTF_8);
-                try (Statement statement = db.createStatement()) {
-                    statement.execute(sql);
+                String[] fields = line.split("\\t", -1);
+                String sql = new String(HexFormat.of().parseHex(fields[0]), StandardCharsets.UTF_8);
+                try {
+                    if (fields.length == 1) {
+                        try (Statement statement = db.createStatement()) { statement.execute(sql); }
+                    } else {
+                        try (PreparedStatement statement = db.prepareStatement(sql)) {
+                            for (int i = 1; i < fields.length; i++) {
+                                String field = fields[i];
+                                if (field.equals("N")) statement.setObject(i, null);
+                                else {
+                                    byte[] value = HexFormat.of().parseHex(field.substring(1));
+                                    switch (field.charAt(0)) {
+                                        case 'S' -> statement.setString(i, new String(value, StandardCharsets.UTF_8));
+                                        case 'B' -> statement.setBytes(i, value);
+                                        default -> throw new IOException("invalid parameter frame");
+                                    }
+                                }
+                            }
+                            statement.execute();
+                        }
+                    }
                 } catch (SQLException failure) {
                     System.err.printf("JDBC execution failed (SQLState=%s, vendorCode=%d)%n",
                             failure.getSQLState(), failure.getErrorCode());

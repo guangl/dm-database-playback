@@ -16,7 +16,17 @@ const connection = await driver.getConnection(JSON.parse(process.env.PLAYBACK_CO
 try {
     console.log('READY', name, entry, driver.versionString ?? '');
     for await (const line of createInterface({input:process.stdin, crlfDelay:Infinity})) {
-        await connection.execute(Buffer.from(line, 'hex').toString('utf8'));
+        const [query, ...fields] = line.split('\t');
+        const sql = Buffer.from(query, 'hex').toString('utf8');
+        const parameters = fields.map(field => {
+            if (field === 'N') return null;
+            const bytes = Buffer.from(field.slice(1), 'hex');
+            if (field.startsWith('B')) return bytes;
+            if (field.startsWith('S')) return bytes.toString('utf8');
+            throw new Error('invalid parameter frame');
+        });
+        if (parameters.length) await connection.execute(sql, parameters);
+        else await connection.execute(sql);
         console.log('OK');
     }
 } finally {

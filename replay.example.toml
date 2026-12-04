@@ -2,6 +2,8 @@
 database = "./workload.duckdb"
 table = "sqllog"
 sql_column = "sql"
+# When combining logs, retain the original log identifier at import.
+# file_column = "source_log"
 # Use the original execution ordinal if your imported table has one.
 # order_by = ["sequence_number"]
 

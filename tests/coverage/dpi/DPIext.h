@@ -22,3 +22,17 @@ DPIRETURN dpi_free_env(dhenv);
 DPIRETURN dpi_get_diag_rec(sdint2, dhandle, sdint2, sdint4 *, sdbyte *, sdint2,
                            sdint2 *);
 DPIRETURN dpi_get_con_attr(dhcon, sdint4, dpointer, sdint4, sdint4 *);
+
+#include <stdint.h>
+typedef intptr_t slength;
+typedef uintptr_t ulength;
+typedef unsigned short udint2;
+#define DSQL_NULL_DATA (-1)
+#define DSQL_PARAM_INPUT 1
+#define DSQL_C_NCHAR 1
+#define DSQL_C_BINARY (-2)
+#define DSQL_VARCHAR 12
+#define DSQL_VARBINARY (-3)
+DPIRETURN dpi_prepare(dhstmt, sdbyte *);
+DPIRETURN dpi_bind_param(dhstmt, udint2, sdint2, sdint2, sdint2, ulength, sdint2, dpointer, slength, slength *);
+DPIRETURN dpi_exec(dhstmt);

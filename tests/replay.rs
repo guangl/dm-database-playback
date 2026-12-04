@@ -115,3 +115,67 @@ fn logger_keeps_status_and_sql_on_separate_channels() {
         "completed: 1 records"
     );
 }
+
+#[test]
+fn parquet_bindings_follow_session_statement_and_execution_order() {
+    let dir = fixture(
+        r#"
+        create table events as select * from (values
+        (1,'a','s', 'DDL','create table t(k,n,v,b,z)'),
+        (2,'a','s', NULL,$$PARAMS(SEQNO, TYPE, DATA)={(1, VARCHAR, 'O''Brien, ) 中文'), (0, INTEGER, 37), (2,BLOB,0x00FF), (3, VARCHAR, NULL)}$$),
+        (3,'b','s', NULL,$$PARAMS(SEQNO, TYPE, DATA)={(0,DEC,1.25),(1,VARCHAR,''),(2,BLOB,0x),(3,VARCHAR,'NULL')}$$),
+        (4,'a','s','INS','insert into t values(:1,:1,:2,:3,:4) /* ? */'),
+        (5,'b','s','INS','insert into t values(:1,:1,:2,:3,:4)'),
+        (6,'a','s','INS','insert into t values(:1,:1,:2,:3,:4)'),
+        (7,'a','s', NULL,$$PARAMS(SEQNO, TYPE, DATA)={(0,INTEGER,9)}$$),
+        (8,'a','s','INS','insert into t(k,v) values(?, ''?:1'') -- :8')
+        ) r(seq,sess_id,statement,tag,sql);
+    "#,
+    );
+    let db = dir.path().join("input.duckdb");
+    assert!(Command::new("duckdb").current_dir(dir.path()).arg(&db)
+        .args(["-c","copy events to 'records.parquet' (format parquet); drop table events; create table events as from read_parquet('records.parquet')"])
+        .status().unwrap().success());
+    let out = replay(dir.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "completed: 5 records"
+    );
+    assert!(Command::new(if cfg!(windows) { "python" } else { "python3" }).args(["-c",
+        "import sqlite3,sys; rows=sqlite3.connect(sys.argv[1]).execute('select * from t order by rowid').fetchall(); a=(37,37,\"O'Brien, ) 中文\",bytes([0,255]),None); assert rows==[a,(1.25,1.25,'',b'','NULL'),a,(9,None,'?:1',None,None)],rows"])
+        .arg(dir.path().join("out.db")).status().unwrap().success());
+}
+
+#[test]
+fn missing_file_local_binding_stops_before_executing_the_row() {
+    let dir = fixture(
+        r#"
+        create table events as select * from (values
+        (1,'one','s','t', 'create table result(n)'),
+        (2,'one','s','t', 'PARAMS(SEQNO, TYPE, DATA)={(0, INT, 5)}'),
+        (3,'one','s','t', 'insert into result values(?)'),
+        (4,'two','s','t', 'insert into result values(?)')
+        ) r(seq,source_log,sess_id,statement,sql)
+    "#,
+    );
+    let config = dir.path().join("run.toml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("[source]", "[source]\nfile_column='source_log'"),
+    )
+    .unwrap();
+    let out = replay(dir.path());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(
+        err.contains("input row 4, 2 acknowledged") && err.contains("missing PARAMS"),
+        "{err}"
+    );
+}

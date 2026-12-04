@@ -49,6 +49,8 @@ with tempfile.TemporaryDirectory() as tmp:
         env={**env, "PLAYBACK_CONNECTION": "/nonexistent-parent/file.db"},
         error="open",
     )
+    for suffix, error in [("", "empty parameter"), ("Szz", "hex"), ("Z", "invalid parameter")]:
+        run([worker], env=env, raw="73656c656374203f\t" + suffix + "\n", error=error)
     run([worker], env=env, raw="xyz\n", error="hex")
     run([worker], env=env, raw="61", error="EOF")
     run([worker], ["bad SQL"], env, error="syntax")

@@ -13,14 +13,14 @@ pub async fn run(config: Config) -> Result<u64> {
         "starting replay with {:?} executor",
         config.executor.interface
     );
-    let mut rows = DuckDbRows::open(&config.source)?;
+    let mut rows = DuckDbRows::open(&config.source, config.executor.interface)?;
     let mut count = 0;
     let mut next = rows.next(count).await?;
     let mut session = Session::start(command).await?;
-    while let Some(sql) = next {
+    while let Some(frame) = next {
         let row = count + 1;
         session
-            .execute(&sql)
+            .execute(&frame)
             .await
             .with_context(|| format!("incomplete at row {row}, {count} acknowledged"))?;
         count = row;

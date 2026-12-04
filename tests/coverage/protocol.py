@@ -6,16 +6,27 @@ import sys
 
 STATEMENTS = [
     "create table t(x int)",
-    "insert into t values(42)",
+    ("insert into t values(CAST(? AS INTEGER))", ["S3432"]),
     "insert into t values(42)",
     "create table result(n int check(n=2))",
     "insert into result select count(*) from t",
+    "create table bound_values(v varchar(40) check(v='O''Brien'), n int check(n is null), b varbinary(10))",
+    ("insert into bound_values values(?,?,?)", ["S4f27427269656e", "N", "B00ff"]),
 ]
 
 
 def run(command, statements=STATEMENTS, env=None, error=None, raw=None):
+    def frame(statement):
+        if isinstance(statement, str):
+            return statement.encode().hex()
+        sql, args = statement
+        if (env or os.environ).get("PLAYBACK_PROVIDER_TYPE", "").endswith("SqliteConnection"):
+            for i in range(len(args)):
+                sql = sql.replace("?", f":p{i+1}", 1)
+        return "\t".join([sql.encode().hex(), *args])
+
     payload = (
-        raw if raw is not None else "".join(s.encode().hex() + "\n" for s in statements)
+        raw if raw is not None else "".join(frame(s) + "\n" for s in statements)
     )
     p = subprocess.run(
         command,
@@ -41,3 +52,5 @@ def run(command, statements=STATEMENTS, env=None, error=None, raw=None):
 
 if __name__ == "__main__":
     run(sys.argv[1:])
+    invalid = "select ?".encode().hex() + "\tZ\n"
+    run(sys.argv[1:], raw=invalid, error="invalid parameter frame")
