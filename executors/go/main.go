@@ -63,11 +63,33 @@ func run() (err error) {
 		if err != nil {
 			return err
 		}
-		sqlText, err := hex.DecodeString(strings.TrimSpace(line))
+		fields := strings.Split(strings.TrimRight(line, "\r\n"), "\t")
+		sqlText, err := hex.DecodeString(fields[0])
 		if err != nil {
 			return err
 		}
-		if _, err = conn.ExecContext(ctx, string(sqlText)); err != nil {
+		args := make([]any, len(fields)-1)
+		for i, field := range fields[1:] {
+			if field == "N" {
+				continue
+			}
+			if field == "" {
+				return fmt.Errorf("empty parameter field")
+			}
+			value, err := hex.DecodeString(field[1:])
+			if err != nil {
+				return err
+			}
+			switch field[0] {
+			case 'S':
+				args[i] = string(value)
+			case 'B':
+				args[i] = value
+			default:
+				return fmt.Errorf("invalid parameter frame")
+			}
+		}
+		if _, err = conn.ExecContext(ctx, string(sqlText), args...); err != nil {
 			return err
 		}
 		fmt.Println("OK")

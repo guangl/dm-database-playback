@@ -1,5 +1,12 @@
 #ifndef PLAYBACK_REPLAY_H
 #define PLAYBACK_REPLAY_H
-/* Executors return zero after the driver finishes one statement. */
-int replay_stream(int (*execute)(const char *sql));
+#include <stddef.h>
+typedef struct {
+    char kind;
+    char *data;
+    size_t length;
+} replay_param;
+
+typedef int (*replay_execute)(const char *sql, const replay_param *params, size_t count);
+int replay_stream(replay_execute execute);
 #endif

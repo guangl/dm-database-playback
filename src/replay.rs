@@ -6,23 +6,28 @@ use crate::{
 use anyhow::{Context, Result};
 
 /// Keep a single statement in flight so acknowledgements match DuckDB row order.
-pub async fn run(config: Config) -> Result<u64> {
+pub async fn run(config: Config) -> Result<(u64, u64)> {
     let workspace = tempfile::tempdir()?;
     let command = executor::command(&config, workspace.path())?;
     log::debug!(
         "starting replay with {:?} executor",
         config.executor.interface
     );
-    let mut rows = DuckDbRows::open(&config.source)?;
+    let mut rows = DuckDbRows::open(&config.source, config.executor.interface)?;
     let mut count = 0;
+    let mut executions = 0;
     let mut next = rows.next(count).await?;
     let mut session = Session::start(command).await?;
-    while let Some(sql) = next {
+    while let Some(record) = next {
         let row = count + 1;
-        session
-            .execute(&sql)
-            .await
-            .with_context(|| format!("incomplete at row {row}, {count} acknowledged"))?;
+        let frames = record.frames();
+        let groups = frames.len();
+        for (i, frame) in frames.enumerate() {
+            session.execute(&frame).await.with_context(|| format!(
+                "incomplete at row {row}, {count} acknowledged records, group {}/{groups}, {executions} acknowledged executions", i+1
+            ))?;
+            executions += 1;
+        }
         count = row;
         next = rows.next(count).await?;
     }
@@ -30,5 +35,5 @@ pub async fn run(config: Config) -> Result<u64> {
         .finish()
         .await
         .with_context(|| format!("executor finalization failed after {count} records"))?;
-    Ok(count)
+    Ok((count, executions))
 }

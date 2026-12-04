@@ -18,6 +18,7 @@ pub struct Config {
 pub struct Source {
     pub database: PathBuf,
     pub table: String,
+    pub file_column: Option<String>,
     pub sql_column: Option<String>,
     pub order_by: Option<Vec<String>>,
 }

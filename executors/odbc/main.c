@@ -19,16 +19,32 @@ static int failed(SQLRETURN rc, SQLSMALLINT type, SQLHANDLE handle, const char *
     return 1;
 }
 
-static int execute(const char *sql) {
+static int execute(const char *sql, const replay_param *params, size_t count) {
     SQLHSTMT stmt;
     if (failed(SQLAllocHandle(SQL_HANDLE_STMT, connection, &stmt), SQL_HANDLE_DBC, connection, "SQLAllocHandle")) return 1;
-    SQLRETURN rc = SQLExecDirectA(stmt, (SQLCHAR *)sql, SQL_NTS);
-    int error = rc != SQL_NO_DATA && failed(rc, SQL_HANDLE_STMT, stmt, "SQLExecDirect");
+    SQLLEN *lengths = count ? calloc(count, sizeof(*lengths)) : NULL;
+    SQLRETURN rc = SQL_ERROR;
+    int error = 0;
+    if (count) {
+        error = !lengths || failed(SQLPrepareA(stmt, (SQLCHAR *)sql, SQL_NTS), SQL_HANDLE_STMT, stmt, "SQLPrepare");
+        for (size_t i = 0; !error && i < count; i++) {
+            const replay_param *p = &params[i];
+            int binary = p->kind == 'B';
+            lengths[i] = p->kind == 'N' ? SQL_NULL_DATA : (SQLLEN)p->length;
+            error = failed(SQLBindParameter(stmt, (SQLUSMALLINT)(i+1), SQL_PARAM_INPUT,
+                binary ? SQL_C_BINARY : SQL_C_CHAR, binary ? SQL_VARBINARY : SQL_VARCHAR,
+                p->length ? p->length : 1, 0, p->data ? p->data : "", p->length, &lengths[i]),
+                SQL_HANDLE_STMT, stmt, "SQLBindParameter");
+        }
+        if (!error) rc = SQLExecute(stmt);
+    } else rc = SQLExecDirectA(stmt, (SQLCHAR *)sql, SQL_NTS);
+    if (!error && rc != SQL_NO_DATA) error = failed(rc, SQL_HANDLE_STMT, stmt, count ? "SQLExecute" : "SQLExecDirect");
     if (!error && rc != SQL_NO_DATA) {
         while (SQL_SUCCEEDED(rc = SQLMoreResults(stmt))) {}
         error = rc != SQL_NO_DATA && failed(rc, SQL_HANDLE_STMT, stmt, "SQLMoreResults");
     }
     SQLFreeHandle(SQL_HANDLE_STMT, stmt);
+    free(lengths);
     return error;
 }
 

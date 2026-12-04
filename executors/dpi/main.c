@@ -15,7 +15,7 @@ static void *library;
 
 /* Derive every entry point's calling convention and types from the user's SDK. */
 #define REQUIRED(X) X(alloc_env) X(alloc_con) X(login) X(alloc_stmt) X(exec_direct) \
-                    X(free_stmt) X(logout) X(free_con) X(free_env) X(get_diag_rec)
+                    X(prepare) X(bind_param) X(exec) X(free_stmt) X(logout) X(free_con) X(free_env) X(get_diag_rec)
 #define DECLARE(name) static __typeof__(&dpi_##name) fn_##name;
 REQUIRED(DECLARE)
 DECLARE(get_con_attr)
@@ -46,12 +46,28 @@ static int failed(DPIRETURN rc, sdint2 type, dhandle handle, const char *operati
     return 1;
 }
 
-static int execute(const char *sql) {
+static int execute(const char *sql, const replay_param *params, size_t count) {
     dhstmt stmt;
     if (failed(fn_alloc_stmt(connection, &stmt), DSQL_HANDLE_DBC, connection, "dpi_alloc_stmt")) return 1;
-    DPIRETURN rc = fn_exec_direct(stmt, (sdbyte *)sql);
-    int error = rc != DSQL_NO_DATA && failed(rc, DSQL_HANDLE_STMT, stmt, "dpi_exec_direct");
+    slength *lengths = count ? calloc(count, sizeof(*lengths)) : NULL;
+    DPIRETURN rc = 0;
+    int error = 0;
+    if (count) {
+        error = !lengths || failed(fn_prepare(stmt, (sdbyte *)sql), DSQL_HANDLE_STMT, stmt, "dpi_prepare");
+        for (size_t i = 0; !error && i < count; i++) {
+            const replay_param *p = &params[i];
+            int binary = p->kind == 'B';
+            lengths[i] = p->kind == 'N' ? DSQL_NULL_DATA : (slength)p->length;
+            error = failed(fn_bind_param(stmt, (udint2)(i+1), DSQL_PARAM_INPUT,
+                binary ? DSQL_C_BINARY : DSQL_C_NCHAR, binary ? DSQL_VARBINARY : DSQL_VARCHAR,
+                p->length ? p->length : 1, 0, p->data ? p->data : "", p->length, &lengths[i]),
+                DSQL_HANDLE_STMT, stmt, "dpi_bind_param");
+        }
+        if (!error) rc = fn_exec(stmt);
+    } else rc = fn_exec_direct(stmt, (sdbyte *)sql);
+    if (!error && rc != DSQL_NO_DATA) error = failed(rc, DSQL_HANDLE_STMT, stmt, count ? "dpi_exec" : "dpi_exec_direct");
     if (!DSQL_SUCCEEDED(fn_free_stmt(stmt))) error = 1;
+    free(lengths);
     return error;
 }
 

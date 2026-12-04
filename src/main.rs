@@ -1,3 +1,4 @@
+mod bindings;
 mod cli;
 mod config;
 mod executor;

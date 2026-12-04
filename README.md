@@ -38,9 +38,11 @@ dm playback --config replay.toml
 
 ## DuckDB 输入与回放语义
 
-`[source]` 需要 `database` 和 `table`（支持 `schema.table`）。SQL 列默认叫 `sql`。普通导入表默认按 DuckDB `rowid` 排序。若需要还原原始执行顺序，配置唯一的排序键，如 `order_by = ["event_time", "sequence_number"]`。视图需提供自己的排序列。每行 SQL 原样发送，支持换行、中文和重复记录。空值或空字符串导致回放停止。
+`[source]` 需要 `database` 和 `table`（支持 `schema.table`）。SQL 列默认叫 `sql`。普通导入表默认按 DuckDB `rowid` 排序。若需要还原原始执行顺序，配置唯一的排序键，如 `order_by = ["event_time", "sequence_number"]`。视图需提供自己的排序列。每条执行记录独立回放，支持换行、中文和重复记录。空值或空字符串导致回放停止。
 
-此版本串行回放 SQL 文本。多会话并发、原始时间间隔及单独记录的绑定参数尚未还原。含占位符的语句需要业务参数才能准确重放。事务遵循当前连接的驱动设置和 SQL 中的显式事务指令。
+回放 sqllog2db 原始 Parquet 时，保留 `sql`、`tag`、`ep`、`sess_id`、`trx_id`、`statement` 和无标签的 `PARAMS(SEQNO, TYPE, DATA)` 记录。控制端按源顺序更新同一 EP、会话、事务和语句的绑定，执行器通过驱动绑定 `?` 或 `:1`、`:2` 等占位符。同一关联键下连续多条 PARAMS 对应一条批量执行记录时，按顺序执行每组参数，保留重复组，并分别统计执行记录数和实际执行次数。多个原始日志分别导出并导入同一张表时，在导入阶段保留原始日志标识列，并设置 `source.file_column`，避免不同文件重用会话和语句编号时串用参数。单文件默认无需配置。
+
+控制端按记录串行发送到一个目标会话。事务遵循当前连接的驱动设置和 SQL 中的显式事务指令。
 
 ## 选择执行器
 
@@ -106,7 +108,7 @@ Rust 控制端使用 clap 解析命令行，Tokio 管理 DuckDB 和执行器子�
 
 新增接口时，在 `executors/<interface>/` 实现驱动加载和执行循环。在 `config::Interface` 中注册配置值后，`--list-interfaces` 会自动列出它。在 `launch.rs` 的枚举匹配中配置启动方式；特殊连接参数集中放入 `environment.rs`。
 
-执行器连接成功后向 stdout 写一行 `READY <驱动信息>`。此后每读入一行十六进制编码的 UTF-8 SQL，就执行一次，成功后写一行 `OK` 并刷新输出。错误诊断写入 stderr 并以非零状态退出；正常读到 EOF 后释放连接。接入后，在 `tests/executor.rs` 验证配置分派，在 `tests/coverage/` 加入执行器的回放与覆盖率检查。
+执行器连接成功后向 stdout 写一行 `READY <驱动信息>`。每行请求的首字段是十六进制编码的 UTF-8 SQL，后续字段以制表符分隔，按驱动的位置顺序绑定。`S` 加 UTF-8 十六进制表示字符串，`B` 加十六进制表示字节，`N` 表示 SQL NULL。无参数时只有首字段。执行成功后写一行 `OK` 并刷新输出。错误诊断写入 stderr 并以非零状态退出；正常读到 EOF 后释放连接。接入后，在 `tests/executor.rs` 验证配置分派，在 `tests/coverage/` 加入执行器的回放与覆盖率检查。
 
 ## 开发验证
 

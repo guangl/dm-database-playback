@@ -17,17 +17,31 @@ args = json.loads(target)
 conn = module.connect(**args)
 identity = f"{name} {source} {getattr(module, '__version__', '')}"
 
-def execute(sql):
+def parameter(field):
+    if field == "N":
+        return None
+    data = bytes.fromhex(field[1:])
+    if field.startswith("B"):
+        return data
+    if field.startswith("S"):
+        return data.decode("utf-8")
+    raise ValueError("invalid parameter frame")
+
+def execute(sql, params):
     cursor = conn.cursor()
     try:
-        cursor.execute(sql)
+        if params:
+            cursor.execute(sql, params)
+        else:
+            cursor.execute(sql)
     finally:
         cursor.close()
 
 try:
     print("READY", identity, flush=True)
     for line in sys.stdin:
-        execute(bytes.fromhex(line).decode("utf-8"))
+        sql, *fields = line.rstrip("\r\n").split("\t")
+        execute(bytes.fromhex(sql).decode("utf-8"), tuple(map(parameter, fields)))
         print("OK", flush=True)
 finally:
     conn.close()

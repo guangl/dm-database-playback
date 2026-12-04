@@ -74,8 +74,12 @@ pub async fn run() -> Result<()> {
             .context("create new configuration")?;
         file.write_all(include_bytes!("../replay.example.toml"))?;
     } else if let Some(file) = cli.config {
-        let count = replay::run(Config::load(&file)?).await?;
-        println!("completed: {count} records");
+        let (count, executions) = replay::run(Config::load(&file)?).await?;
+        if executions == count {
+            println!("completed: {count} records");
+        } else {
+            println!("completed: {count} records ({executions} executions)");
+        }
     } else if cli.list_interfaces {
         let names = Interface::value_variants()
             .iter()
