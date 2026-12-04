@@ -23,7 +23,7 @@ impl Executor {
 pub fn command(executor: &Executor, workspace: &Path) -> Result<Command> {
     let command = match executor.interface {
         Interface::Python => {
-            let mut cmd = executor.runtime("python3");
+            let mut cmd = executor.runtime(if cfg!(windows) { "python" } else { "python3" });
             cmd.args(["-u", "-c", include_str!("../../executors/python/worker.py")]);
             cmd
         }

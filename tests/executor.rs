@@ -1,6 +1,8 @@
 mod common;
 use common::{fixture, replay};
-use std::{fs, process::Command};
+use std::fs;
+#[cfg(unix)]
+use std::process::Command;
 
 #[test]
 fn rejects_missing_driver_before_connecting() {

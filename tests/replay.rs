@@ -20,7 +20,7 @@ fn preserves_order_duplicates_and_multiline_sql() {
         String::from_utf8(out.stdout).unwrap().trim(),
         "completed: 4 records"
     );
-    assert!(Command::new("python3").args(["-c","import sqlite3,sys; assert sqlite3.connect(sys.argv[1]).execute('select n from summary').fetchone()==(2,)"])
+    assert!(Command::new(if cfg!(windows) { "python" } else { "python3" }).args(["-c","import sqlite3,sys; assert sqlite3.connect(sys.argv[1]).execute('select n from summary').fetchone()==(2,)"])
         .arg(dir.path().join("out.db")).status().unwrap().success());
 }
 
@@ -33,7 +33,7 @@ fn execution_failure_reports_acknowledged_rows_and_stops() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("row 2, 1 acknowledged"));
     assert!(
-        Command::new("python3")
+        Command::new(if cfg!(windows) { "python" } else { "python3" })
             .args([
                 "-c",
                 "import sqlite3,sys; sqlite3.connect(sys.argv[1]).execute('select * from t')"

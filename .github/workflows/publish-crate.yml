@@ -1,0 +1,32 @@
+name: Publish crate
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to publish from the corresponding crate-v tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/crate-v${{ inputs.version }}
+          persist-credentials: false
+      - name: Verify package identity
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          rustup update stable --no-self-update
+          cargo +stable metadata --format-version 1 --no-deps --locked |
+            jq -e --arg version "$VERSION" '.packages | any(.name == "dm-database-playback" and .version == $version)'
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo +stable publish --registry crates-io --locked --package dm-database-playback

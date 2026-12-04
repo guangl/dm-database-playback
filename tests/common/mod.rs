@@ -32,14 +32,11 @@ connection_env = "PLAYBACK_TEST_TARGET"
 }
 
 pub fn replay(path: &Path) -> Output {
-    let target = format!(
-        r#"{{"database":"{}","isolation_level":null}}"#,
-        path.join("out.db").display()
-    );
+    let target = serde_json::json!({"database": path.join("out.db"), "isolation_level": null});
     Command::new(env!("CARGO_BIN_EXE_playback"))
         .arg("--config")
         .arg(path.join("run.toml"))
-        .env("PLAYBACK_TEST_TARGET", target)
+        .env("PLAYBACK_TEST_TARGET", target.to_string())
         .output()
         .unwrap()
 }

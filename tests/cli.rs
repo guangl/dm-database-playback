@@ -58,3 +58,49 @@ fn clap_rejects_missing_and_conflicting_actions() {
         assert!(String::from_utf8_lossy(&out.stderr).contains("Usage: playback"));
     }
 }
+
+#[test]
+fn installed_cli_scaffold() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_playback"))
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap()
+    };
+    let metadata = run(&["--dameng-plugin-info"]);
+    let info: toml::Table = toml::from_str(std::str::from_utf8(&metadata.stdout).unwrap()).unwrap();
+    assert_eq!(info["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+    assert!(run(&["--init", "cfg"]).status.success());
+    assert_eq!(
+        fs::read(dir.path().join("cfg")).unwrap(),
+        include_bytes!("../replay.example.toml")
+    );
+    fs::write(dir.path().join("cfg"), "local").unwrap();
+    assert!(!run(&["--init", "cfg"]).status.success());
+    assert_eq!(fs::read(dir.path().join("cfg")).unwrap(), b"local");
+    let completion = run(&["--completion", "powershell"]);
+    assert!(
+        String::from_utf8(completion.stdout)
+            .unwrap()
+            .contains("Register-ArgumentCompleter")
+    );
+    assert!(
+        !run(&[
+            "--config",
+            "missing",
+            "--log-level",
+            "debug",
+            "--log-file",
+            "replay.log"
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        fs::read_to_string(dir.path().join("replay.log"))
+            .unwrap()
+            .contains("locate replay configuration")
+    );
+}

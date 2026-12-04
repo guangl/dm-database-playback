@@ -8,12 +8,12 @@
 
 ## 从 JDBC 开始
 
-准备 Rust 工具链、PATH 中的 `duckdb` CLI、JDK 17 或更新版本、业务使用的 JDBC JAR，以及可用于回放的达梦目标库。在目标库执行 DDL 和 DML 会产生真实变更。
+准备 dameng-cli v0.2.4、PATH 中的 `duckdb` CLI、JDK 17 或更新版本、业务使用的 JDBC JAR，以及可用于回放的达梦目标库。在目标库执行 DDL 和 DML 会产生真实变更。
 
 ```sh
-cargo build --release --locked
-dm install ./target/release/playback
-cp replay.example.toml replay.toml
+dm install --release guangl/dm-database-playback --tag v0.1.0
+dm show @guangl/playback
+dm playback --init replay.toml
 ```
 
 在 `replay.toml` 填写源数据库路径、导入表名和驱动路径。配置文件中的相对路径以配置文件所在目录为基准。JDBC 示例可以使用以下目标设置，分别从环境读取连接地址和凭据：
@@ -33,6 +33,8 @@ dm playback --config replay.toml
 ```
 
 也可直接调用 `target/release/playback --config replay.toml`。启动成功会向 stderr 输出驱动信息，正常完成向 stdout 输出执行记录数。加载、连接或执行失败返回非零状态。中断后已执行的操作可能已提交，程序不会自动重试。
+
+从源码安装时运行 `cargo build --release --locked` 和 `dm install ./target/release/playback`。平台、执行器包、命令补全及故障处理见[安装与发布指南](https://guangl.github.io/dm-database-playback/install.html)。
 
 ## DuckDB 输入与回放语义
 
