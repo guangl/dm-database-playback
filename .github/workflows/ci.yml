@@ -31,6 +31,7 @@ jobs:
           cargo +stable install --locked cargo-llvm-cov --version 0.8.7
           cargo +stable llvm-cov --locked --summary-only --fail-under-lines 95
           cargo +stable run --locked -- --dameng-plugin-info
+          cargo +stable package --locked
 
   executors:
     name: Build executor entry points
