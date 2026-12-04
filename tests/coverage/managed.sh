@@ -18,14 +18,16 @@ nodejs)
     npx --yes c8@10.1.3 report --reports-dir "$out/node-report" --temp-directory "$NODE_V8_COVERAGE" --all --include='executors/nodejs/**' --check-coverage --lines 95
     ;;
 jdbc)
-    maven=https://repo.maven.apache.org/maven2
+    fetch_jar() {
+        local path=$1 name=$2 sha256=$3
+        curl -fsSL --retry 1 "https://repo.maven.apache.org/maven2/$path" -o "$out/$name.jar" ||
+            curl -fsSL --retry 3 "https://maven-central.storage-download.googleapis.com/maven2/$path" -o "$out/$name.jar"
+        printf '%s  %s\n' "$sha256" "$out/$name.jar" | shasum -a 256 -c -
+    }
     version=0.8.14
-    for artifact in 'agent runtime' 'cli nodeps'; do
-        read -r tool classifier <<< "$artifact"
-        url="$maven/org/jacoco/org.jacoco.$tool/$version/org.jacoco.$tool-$version-$classifier.jar"
-        curl -fsSL --retry 3 "$url" -o "$out/$tool.jar"
-    done
-    curl -fsSL --retry 3 "$maven/com/h2database/h2/2.3.232/h2-2.3.232.jar" -o "$out/h2.jar"
+    fetch_jar "org/jacoco/org.jacoco.agent/$version/org.jacoco.agent-$version-runtime.jar" agent 3fb76eea65f81bd9415202bab34b6571728841dff1ab8e6bbe81adc2e299face
+    fetch_jar "org/jacoco/org.jacoco.cli/$version/org.jacoco.cli-$version-nodeps.jar" cli 811c7f8c6b358c5d68a8973cfa867f6892be7a671b697a4b13c4b447e6daf75c
+    fetch_jar "com/h2database/h2/2.3.232/h2-2.3.232.jar" h2 8dae62d22db8982c3dcb3826edb9c727c5d302063a67eef7d63d82de401f07d3
     mkdir "$out/classes"
     javac -g -d "$out/classes" executors/jdbc/*.java
     export PLAYBACK_PROVIDER_TYPE=org.h2.Driver PLAYBACK_CONNECTION=jdbc:h2:mem:test PLAYBACK_DRIVER="$out/h2.jar"
