@@ -25,10 +25,11 @@ jobs:
       - name: Format, lint and test
         run: |
           rustup update stable --no-self-update
-          rustup component add --toolchain stable rustfmt clippy
+          rustup component add --toolchain stable rustfmt clippy llvm-tools-preview
           cargo +stable fmt --check
           cargo +stable clippy --locked --all-targets -- -D warnings
-          cargo +stable test --locked
+          cargo +stable install --locked cargo-llvm-cov --version 0.8.7
+          cargo +stable llvm-cov --locked --summary-only --fail-under-lines 95
           cargo +stable run --locked -- --dameng-plugin-info
 
   executors:

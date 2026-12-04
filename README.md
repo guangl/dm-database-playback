@@ -93,4 +93,18 @@ C# 使用 .NET 8。将 provider 及其托管、原生依赖按其发布目录部
 
 `cargo test --locked` 通过 DuckDB CLI、Python sqlite3 和临时数据库验证回放顺序、重复记录与故障处理。执行 `cargo fmt --check` 和 `cargo clippy --all-targets --locked -- -D warnings` 检查 Rust 代码。上线前用对应业务驱动和目标达梦版本回放一组代表性 SQL。
 
+### 95% 覆盖率门槛
+
+PR 和 `main` 都运行覆盖率检查。Rust 控制端、JDBC、Python、Node.js、C# 各自至少覆盖 95% 的生产代码可执行行；Go 执行器使用工具链原生的语句覆盖率。Linux 原生测试分别检查 ODBC、DPI 和共享 C 协议实现的行覆盖率。任一项低于 95% 即失败。
+
+本地运行控制端检查：
+
+```sh
+rustup component add llvm-tools-preview
+cargo install --locked cargo-llvm-cov --version 0.8.7
+cargo llvm-cov --locked --summary-only --fail-under-lines 95
+```
+
+执行器的测量入口位于 `tests/coverage/`，依赖安装命令见 `.github/workflows/coverage.yml`。测试使用临时数据库和兼容协议的测试驱动；覆盖率衡量回放代码的执行情况，业务驱动与真实达梦数据库的兼容性需单独验证。
+
 <!-- ANCHOR_END: guide -->
