@@ -2,6 +2,10 @@
 name = "dm-database-playback"
 version = "0.1.0"
 edition = "2024"
+license = "Apache-2.0"
+description = "Replay DuckDB SQL log records through the business application's Dameng driver"
+repository = "https://github.com/guangl/dm-database-playback"
+documentation = "https://guangl.github.io/dm-database-playback/"
 default-run = "playback"
 
 [[bin]]

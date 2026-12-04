@@ -1,5 +1,9 @@
 # 达梦 SQL 日志回放
 
+[使用文档](https://guangl.github.io/dm-database-playback/) · [配置示例](replay.example.toml) · [更新日志](CHANGELOG.md) · [Apache License 2.0](LICENSE)
+
+<!-- ANCHOR: guide -->
+
 `playback` 是 `dameng-cli` 插件。Rust 控制端只读打开已导入日志的 DuckDB，按顺序把 SQL 交给配置选中的执行器。每次启动建立一个目标会话，同一条 SQL 出现几次就执行几次。执行器收到数据库响应后才确认该条记录，控制端随后发送下一条。
 
 ## 从 JDBC 开始
@@ -88,3 +92,5 @@ C# 使用 .NET 8。将 provider 及其托管、原生依赖按其发布目录部
 ## 开发验证
 
 `cargo test --locked` 通过 DuckDB CLI、Python sqlite3 和临时数据库验证回放顺序、重复记录与故障处理。执行 `cargo fmt --check` 和 `cargo clippy --all-targets --locked -- -D warnings` 检查 Rust 代码。上线前用对应业务驱动和目标达梦版本回放一组代表性 SQL。
+
+<!-- ANCHOR_END: guide -->
