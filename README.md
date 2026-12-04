@@ -1,0 +1,90 @@
+# 达梦 SQL 日志回放
+
+`playback` 是 `dameng-cli` 插件。Rust 控制端只读打开已导入日志的 DuckDB，按顺序把 SQL 交给配置选中的执行器。每次启动建立一个目标会话，同一条 SQL 出现几次就执行几次。执行器收到数据库响应后才确认该条记录，控制端随后发送下一条。
+
+## 从 JDBC 开始
+
+准备 Rust 工具链、PATH 中的 `duckdb` CLI、JDK 17 或更新版本、业务使用的 JDBC JAR，以及可用于回放的达梦目标库。在目标库执行 DDL 和 DML 会产生真实变更。
+
+```sh
+cargo build --release --locked
+dm install ./target/release/playback
+cp replay.example.toml replay.toml
+```
+
+在 `replay.toml` 填写源数据库路径、导入表名和驱动路径。配置文件中的相对路径以配置文件所在目录为基准。JDBC 示例可以使用以下目标设置，分别从环境读取连接地址和凭据：
+
+```toml
+[target]
+connection_env = "DM_REPLAY_CONNECTION"
+user_env = "DM_REPLAY_USER"
+password_env = "DM_REPLAY_PASSWORD"
+```
+
+在当前进程环境中设置这三个变量，连接地址形如 `jdbc:dm://127.0.0.1:5236`。随后运行：
+
+```sh
+dm playback --list-interfaces
+dm playback --config replay.toml
+```
+
+也可直接调用 `target/release/playback --config replay.toml`。启动成功会向 stderr 输出驱动信息，正常完成向 stdout 输出执行记录数。加载、连接或执行失败返回非零状态。中断后已执行的操作可能已提交，程序不会自动重试。
+
+## DuckDB 输入与回放语义
+
+`[source]` 需要 `database` 和 `table`（支持 `schema.table`）。SQL 列默认叫 `sql`。普通导入表默认按 DuckDB `rowid` 排序。若需要还原原始执行顺序，配置唯一的排序键，如 `order_by = ["event_time", "sequence_number"]`。视图需提供自己的排序列。每行 SQL 原样发送，支持换行、中文和重复记录。空值或空字符串导致回放停止。
+
+此版本串行回放 SQL 文本。多会话并发、原始时间间隔及单独记录的绑定参数尚未还原。含占位符的语句需要业务参数才能准确重放。事务遵循当前连接的驱动设置和 SQL 中的显式事务指令。
+
+## 选择执行器
+
+`[executor].interface` 唯一决定执行器。改配置并重启即可切换兼容版本。驱动本身和原生依赖由运行环境提供。以下字段位于 `[executor]`；目标值均从 `[target].connection_env` 指定的环境变量读取。
+
+| interface | 驱动配置 | 目标值 |
+| --- | --- | --- |
+| `jdbc` | `driver_path` 指向 JAR，`runtime` 可指定 java。旧 JAR 可用 `provider_type` 指定 JDBC 驱动类 | JDBC URL，支持独立的 `user_env`、`password_env` |
+| `python` | `runtime` 指向虚拟环境的 python，`module` 默认 dmPython。可用 `driver_path` 指定模块所在目录 | JSON 对象，键值原样传给 `connect(**options)` |
+| `nodejs` | `driver_path` 指向安装驱动的 npm 项目目录或驱动入口文件，`module` 默认 dmdb。纯 ESM 包可直接指定入口文件 | JSON 对象，传给 `getConnection(options)` |
+| `csharp` | `runner_path` 指向构建的 Playback.dll；`driver_path` 指向 provider DLL，`provider_type` 指定其 DbConnection 类型；`runtime` 可指定 dotnet | ADO.NET 连接串 |
+| `go` | `runner_path` 指向 Go 执行器，`driver_path` 指向与其匹配的 Go 插件 | 达梦 Go 驱动 DSN |
+| `odbc` | `runner_path` 指向 C 程序 playback-odbc。用 `driver_path` 指定驱动文件或用 `dsn` 指定已注册的数据源 | 其余 ODBC 连接属性，如 `UID=...;PWD=...`。若选择字段均省略，提供完整 ODBC 连接串 |
+| `dpi` | `runner_path` 指向 C 程序 playback-dpi，`driver_path` 指向 DPI 动态库 | 服务器地址，如 `127.0.0.1:5236`，另须配置 `target.user_env` 和 `target.password_env` |
+
+### C 执行器
+
+ODBC 使用系统驱动管理器和 `SQLDriverConnect`。DPI 使用 SDK 头文件声明的函数签名，在启动时从指定动态库解析函数。两个执行器各自使用一条原生连接，无需 Python。
+
+```sh
+# 安装 ODBC 开发头文件和驱动管理器后构建 ODBC
+cmake -S native -B target/native
+cmake --build target/native
+
+# 仅构建 DPI，使用与目标动态库兼容的达梦 SDK 头文件及 GCC 或 Clang
+cmake -S native -B target/dpi -DBUILD_ODBC=OFF -DBUILD_DPI=ON -DDPI_INCLUDE_DIR=/path/to/dm/include
+cmake --build target/dpi
+```
+
+示例（将路径替换为本机文件）：
+
+```toml
+[executor]
+interface = "dpi"
+runner_path = "./target/dpi/playback-dpi"
+driver_path = "/opt/dmdbms/bin/libdmdpi.so"
+```
+
+### Go 和 C# 执行器
+
+Go 插件需要支持 `plugin` 的系统，以及与执行器一致的 Go 工具链、构建参数和共有依赖。以下命令在仓库根目录执行，驱动源目录需要包含 `go.mod`，且包在导入时向 `database/sql` 注册名称 `dm`。版本参数用于报告，请填写实际业务驱动版本。
+
+```sh
+(cd go && go build -o ../target/playback-go .)
+sh go/adapter/build.sh /path/to/business/go-driver 1.0.0 target/dm-driver.so
+dotnet publish csharp/Playback.csproj -c Release -o target/playback-csharp
+```
+
+C# 使用 .NET 8。将 provider 及其托管、原生依赖按其发布目录部署；复杂依赖可提供与 provider 同名的 `.deps.json`。JDBC、Python 和 Node.js 的执行器源代码随控制端嵌入发布。
+
+## 开发验证
+
+`cargo test --locked` 通过 DuckDB CLI、Python sqlite3 和临时数据库验证回放顺序、重复记录与故障处理。执行 `cargo fmt --check` 和 `cargo clippy --all-targets --locked -- -D warnings` 检查 Rust 代码。上线前用对应业务驱动和目标达梦版本回放一组代表性 SQL。

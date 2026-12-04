@@ -1,0 +1,13 @@
+[source]
+database = "./workload.duckdb"
+table = "sqllog"
+sql_column = "sql"
+# Use the original execution ordinal if your imported table has one.
+# order_by = ["sequence_number"]
+
+[executor]
+interface = "jdbc"
+driver_path = "./drivers/DmJdbcDriver.jar"
+
+[target]
+connection_env = "DM_REPLAY_CONNECTION"
