@@ -1,5 +1,5 @@
 use crate::{
-    bindings::{Bindings, Record},
+    bindings::{Bindings, Execution, Record},
     config::{Interface, Source},
 };
 use anyhow::{Context, Result, ensure};
@@ -87,7 +87,7 @@ impl DuckDbRows {
         })
     }
 
-    pub async fn next(&mut self, acknowledged: u64) -> Result<Option<String>> {
+    pub async fn next(&mut self, acknowledged: u64) -> Result<Option<Execution>> {
         loop {
             let Some(row) = self.lines.next_line().await? else {
                 let status = self.child.wait().await?;
@@ -99,14 +99,14 @@ impl DuckDbRows {
             };
             self.record += 1;
             let record: Record = serde_json::from_str(&row).context("invalid DuckDB record")?;
-            if let Some(frame) = self
+            if let Some(execution) = self
                 .bindings
-                .frame(record, self.interface)
+                .execution(record, self.interface)
                 .with_context(|| {
                     format!("input row {}, {acknowledged} acknowledged", self.record)
                 })?
             {
-                return Ok(Some(frame));
+                return Ok(Some(execution));
             }
         }
     }

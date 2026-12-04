@@ -226,3 +226,71 @@ fn requires_transaction_id_for_parameterized_input() {
         assert!(!dir.path().join("out.db").exists());
     }
 }
+
+fn observed_values(dir: &std::path::Path) -> String {
+    let out = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .args(["-c", "import sqlite3,sys; print([v for v, in sqlite3.connect(sys.argv[1]).execute('select v from observed order by rowid')])"])
+        .arg(dir.join("out.db")).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[test]
+fn one_execution_record_applies_each_pending_group_once_in_log_order() {
+    let dir = fixture(
+        r#"create table events as select 0 ep, 's' sess_id, 'stmt' statement, * from (values
+        (1,10,'create table observed(v int)'),
+        (2,10,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,7)}'),
+        (3,20,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,100)}'),
+        (4,10,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,9)}'),
+        (5,10,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,7)}'),
+        (6,10,'insert into observed values(?)'),
+        (7,10,'insert into observed values(?)'),
+        (8,20,'insert into observed values(?)'),
+        (9,10,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,11)}'),
+        (10,10,'insert into observed values(?)'),
+        (11,10,'insert into observed values(?)')
+        ) r(seq,trx_id,sql)"#,
+    );
+    let out = replay(dir.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap().trim(),
+        "completed: 6 records (8 executions)"
+    );
+    assert_eq!(observed_values(dir.path()), "[7, 9, 7, 7, 100, 11, 11]");
+}
+
+#[test]
+fn batch_errors_report_the_group_and_stop_at_the_last_acknowledgement() {
+    for (second, diagnostic, expected) in [
+        ("(0,INT,7)", "group 2/3, 2 acknowledged executions", "[7]"),
+        (
+            "(0,INT,7),(1,INT,9)",
+            "placeholder count in group 2/3",
+            "[]",
+        ),
+    ] {
+        let dir = fixture(&format!("create table events as select 0 ep, 's' sess_id, 'stmt' statement, 10 trx_id, * from (values
+            (1,'create table observed(v int unique)'),
+            (2,'PARAMS(SEQNO, TYPE, DATA)={{(0,INT,7)}}'),
+            (3,'PARAMS(SEQNO, TYPE, DATA)={{{second}}}'),
+            (4,'PARAMS(SEQNO, TYPE, DATA)={{(0,INT,99)}}'),
+            (5,'insert into observed values(?)'),
+            (6,'insert into observed values(101)')
+            ) r(seq,sql)"));
+        let out = replay(dir.path());
+        assert!(!out.status.success());
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(diagnostic), "{err}");
+        assert_eq!(observed_values(dir.path()), expected);
+    }
+}

@@ -2,7 +2,7 @@
 use crate::config::Interface;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::{collections::HashMap, fmt::Write};
+use std::{collections::HashMap, fmt::Write, ops::Range, rc::Rc};
 
 #[derive(Deserialize)]
 pub struct Record {
@@ -236,10 +236,68 @@ fn next_marker(
 }
 
 #[derive(Default)]
-pub struct Bindings(HashMap<BindingKey, Vec<Parameter>>);
+struct ParameterSets {
+    pending: Vec<Rc<[Parameter]>>,
+    last: Option<Rc<[Parameter]>>,
+}
+
+impl ParameterSets {
+    fn for_execution(&mut self) -> Vec<Rc<[Parameter]>> {
+        if let Some(last) = self.pending.last() {
+            self.last = Some(Rc::clone(last));
+            std::mem::take(&mut self.pending)
+        } else {
+            self.last.iter().cloned().collect()
+        }
+    }
+}
+
+pub struct Execution {
+    sql: String,
+    markers: Vec<(Range<usize>, usize)>,
+    interface: Interface,
+    groups: Vec<Rc<[Parameter]>>,
+}
+
+impl Execution {
+    // Render one request at a time: a large batch retains a single SQL template.
+    pub fn frames(&self) -> impl ExactSizeIterator<Item = String> + '_ {
+        self.groups.iter().map(|params| {
+            if self.markers.is_empty() {
+                return hex(self.sql.as_bytes());
+            }
+            let mut query = String::new();
+            let mut arguments = String::new();
+            let mut start = 0;
+            for (position, (range, index)) in self.markers.iter().enumerate() {
+                let p = &params[*index];
+                query.push_str(&self.sql[start..range.start]);
+                start = range.end;
+                if p.cast.is_some() {
+                    query.push_str("CAST(");
+                }
+                if self.interface == Interface::Csharp {
+                    write!(query, ":p{}", position + 1).unwrap();
+                } else {
+                    query.push('?');
+                }
+                if let Some(kind) = &p.cast {
+                    write!(query, " AS {kind})").unwrap();
+                }
+                arguments.push('\t');
+                arguments.push_str(&p.frame);
+            }
+            query.push_str(&self.sql[start..]);
+            hex(query.as_bytes()) + &arguments
+        })
+    }
+}
+
+#[derive(Default)]
+pub struct Bindings(HashMap<BindingKey, ParameterSets>);
 
 impl Bindings {
-    pub fn frame(&mut self, row: Record, interface: Interface) -> Result<Option<String>> {
+    pub fn execution(&mut self, row: Record, interface: Interface) -> Result<Option<Execution>> {
         let sql = row
             .sql
             .filter(|s| !s.is_empty())
@@ -247,27 +305,15 @@ impl Bindings {
         let key = row.key;
         if row.tag.as_deref().unwrap_or("").is_empty() && sql.trim_start().starts_with("PARAMS(") {
             key.validate()?;
-            self.0.insert(key, parse(sql.trim())?);
+            let group = parse(sql.trim())?;
+            self.0.entry(key).or_default().pending.push(group.into());
             return Ok(None);
         }
         let mut cursor = 0;
-        let Some(first_marker) = next_marker(&sql, &mut cursor)? else {
-            return Ok(Some(hex(sql.as_bytes())));
-        };
-        key.validate()?;
-        let params = self
-            .0
-            .get(&key)
-            .context("missing PARAMS for this file, ep, sess_id, trx_id and statement")?;
-        let mut query = String::new();
-        let mut arguments = String::new();
-        let mut seen = 0;
-        let mut highest = 0;
+        let mut markers = Vec::new();
         let mut numbered = None;
-        let mut start = 0;
-        let mut marker = Some(first_marker);
-        while let Some((range, ordinal)) = marker {
-            let index = ordinal.unwrap_or(seen);
+        let mut required = 0;
+        while let Some((range, ordinal)) = next_marker(&sql, &mut cursor)? {
             let colon = ordinal.is_some();
             ensure!(
                 numbered
@@ -275,34 +321,36 @@ impl Bindings {
                     .is_none_or(|previous| previous == colon),
                 "mixed placeholder styles"
             );
-            let p = params
-                .get(index)
-                .context("missing PARAMS for SQL placeholder")?;
-            query.push_str(&sql[start..range.start]);
-            start = range.end;
-            seen += 1;
-            highest = highest.max(index + 1);
-            if p.cast.is_some() {
-                query.push_str("CAST(");
-            }
-            if interface == Interface::Csharp {
-                write!(query, ":p{seen}")?;
-            } else {
-                query.push('?');
-            }
-            if let Some(kind) = &p.cast {
-                write!(query, " AS {kind})")?;
-            }
-            arguments.push('\t');
-            arguments.push_str(&p.frame);
-            marker = next_marker(&sql, &mut cursor)?;
+            let index = ordinal.unwrap_or(markers.len());
+            required = required.max(index + 1);
+            markers.push((range, index));
         }
-        ensure!(
-            params.len() == highest,
-            "PARAMS count differs from placeholder count"
-        );
-        query.push_str(&sql[start..]);
-        Ok(Some(hex(query.as_bytes()) + &arguments))
+        let groups = if markers.is_empty() {
+            vec![Rc::from([])]
+        } else {
+            key.validate()?;
+            let groups = self
+                .0
+                .get_mut(&key)
+                .context("missing PARAMS for this file, ep, sess_id, trx_id and statement")?
+                .for_execution();
+            for (i, group) in groups.iter().enumerate() {
+                ensure!(
+                    group.len() == required,
+                    "PARAMS count differs from placeholder count in group {}/{}: expected {required}, got {}",
+                    i + 1,
+                    groups.len(),
+                    group.len()
+                );
+            }
+            groups
+        };
+        Ok(Some(Execution {
+            sql,
+            markers,
+            interface,
+            groups,
+        }))
     }
 }
 
@@ -359,7 +407,7 @@ mod tests {
     fn isolates_files_and_validates_slots() {
         let mut b = Bindings::default();
         let interface = Interface::Csharp;
-        b.frame(
+        b.execution(
             row(
                 "PARAMS(SEQNO, TYPE, DATA)={(0,VARCHAR,'x'),(1,INT,42)}",
                 "a",
@@ -373,14 +421,14 @@ mod tests {
             ("a", "select :0"),
             ("a", "select :1,?"),
         ] {
-            assert!(b.frame(row(sql, scope), interface).is_err());
+            assert!(b.execution(row(sql, scope), interface).is_err());
         }
         let frame = b
-            .frame(row("select :2,:1 as \"?\", ':8'", "a"), interface)
+            .execution(row("select :2,:1 as \"?\", ':8'", "a"), interface)
             .unwrap()
             .unwrap();
         assert_eq!(
-            frame,
+            frame.frames().next().unwrap(),
             format!(
                 "{}\tS3432\tS78",
                 hex(b"select CAST(:p1 AS INT),:p2 as \"?\", ':8'")
