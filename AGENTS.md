@@ -36,7 +36,7 @@ Document package directories, module names, or ODBC registrations where applicab
 
 ## Development and Testing
 
-Run `cargo fmt --check`, `cargo check`, and `cargo test` for the controller. Test each executor through the CLI with two driver versions and duplicate SQL. Verify actual versions, execution counts, and missing-driver failure before replay.
+Run `cargo fmt --check` and `cargo llvm-cov --locked --fail-under-lines 95` for the controller. Maintain 95% coverage independently for each executor. Go measures statements; other gates measure executable lines. Test each executor through the CLI with two driver versions and duplicate SQL. Verify actual versions, execution counts, and missing-driver failure before replay.
 
 ## Commits and Pull Requests
 

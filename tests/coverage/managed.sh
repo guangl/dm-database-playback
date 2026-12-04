@@ -15,7 +15,7 @@ nodejs)
     export PLAYBACK_DRIVER="$PWD/tests/coverage/node-driver.cjs" PLAYBACK_CONNECTION='{}'
     export NODE_V8_COVERAGE="$out/v8"
     "${protocol[@]}" node nodejs/worker.mjs
-    npx --yes c8@10.1.3 report --temp-directory "$NODE_V8_COVERAGE" --all --include='nodejs/**' --check-coverage --lines 95
+    npx --yes c8@10.1.3 report --reports-dir "$out/node-report" --temp-directory "$NODE_V8_COVERAGE" --all --include='nodejs/**' --check-coverage --lines 95
     ;;
 jdbc)
     maven=https://repo.maven.apache.org/maven2
@@ -30,7 +30,9 @@ jdbc)
     javac -g -d "$out/classes" java-jdbc/*.java
     export PLAYBACK_PROVIDER_TYPE=org.h2.Driver PLAYBACK_CONNECTION=jdbc:h2:mem:test PLAYBACK_DRIVER="$out/h2.jar"
     export PLAYBACK_USER=sa PLAYBACK_PASSWORD=''
-    "${protocol[@]}" java "-javaagent:$out/agent.jar=destfile=$out/jdbc.exec" -cp "$out/classes:$out/h2.jar" PlaybackJdbc
+    jdbc=(java "-javaagent:$out/agent.jar=destfile=$out/jdbc.exec" -cp "$out/classes:$out/h2.jar" PlaybackJdbc)
+    "${protocol[@]}" "${jdbc[@]}"
+    PYTHONPATH=tests/coverage python3 -c 'from protocol import run; import sys; run(sys.argv[1:], ["select * from missing_table"], error="SQLState=42")' "${jdbc[@]}"
     java -jar "$out/cli.jar" report "$out/jdbc.exec" --classfiles "$out/classes" --xml "$out/report.xml"
     python3 tests/coverage/check.py jdbc "$out/report.xml"
     ;;

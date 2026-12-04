@@ -19,6 +19,10 @@ class PlaybackJdbc {
                 String sql = new String(HexFormat.of().parseHex(line), StandardCharsets.UTF_8);
                 try (Statement statement = db.createStatement()) {
                     statement.execute(sql);
+                } catch (SQLException failure) {
+                    System.err.printf("JDBC execution failed (SQLState=%s, vendorCode=%d)%n",
+                            failure.getSQLState(), failure.getErrorCode());
+                    throw failure;
                 }
                 System.out.println("OK");
             }

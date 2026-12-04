@@ -19,5 +19,6 @@ DPIRETURN dpi_free_stmt(dhstmt);
 DPIRETURN dpi_logout(dhcon);
 DPIRETURN dpi_free_con(dhcon);
 DPIRETURN dpi_free_env(dhenv);
-DPIRETURN dpi_get_diag_rec(sdint2, dhandle, sdint2, sdint4 *, sdbyte *, sdint2, sdint2 *);
+DPIRETURN dpi_get_diag_rec(sdint2, dhandle, sdint2, sdint4 *, sdbyte *, sdint2,
+                           sdint2 *);
 DPIRETURN dpi_get_con_attr(dhcon, sdint4, dpointer, sdint4, sdint4 *);

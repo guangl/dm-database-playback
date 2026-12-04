@@ -1,4 +1,5 @@
 """Check raw counts before rounding. Fail closed on empty or missing reports."""
+
 import json
 from pathlib import Path
 import sys
@@ -6,7 +7,11 @@ from xml.etree import ElementTree as ET
 
 
 def gate(name, hit, total, unit="lines"):
-    print(f"{name}: {hit}/{total} {unit} ({100 * hit / total:.2f}%)" if total else f"{name}: empty report")
+    print(
+        f"{name}: {hit}/{total} {unit} ({100 * hit / total:.2f}%)"
+        if total
+        else f"{name}: empty report"
+    )
     if not total or hit * 100 < total * 95:
         raise SystemExit(f"{name} coverage below 95%")
 
@@ -36,6 +41,9 @@ if __name__ == "__main__":
     else:
         report = json.loads(Path(filename).read_text())
         for path in sys.argv[1].split(","):
-            counts = next(f["summary"]["lines"] for f in report["data"][0]["files"]
-                          if f["filename"].endswith("/" + path))
+            counts = next(
+                f["summary"]["lines"]
+                for f in report["data"][0]["files"]
+                if f["filename"].endswith("/" + path)
+            )
             gate(path, counts["covered"], counts["count"])
