@@ -14,14 +14,14 @@ with tempfile.TemporaryDirectory() as tmp:
     tmp = Path(tmp)
     for mode in ("odbc", "dpi"):
         worker = tmp / mode
-        source = f"{mode}/main.c"
+        source = f"executors/{mode}/main.c"
         flags = ["-fprofile-instr-generate", "-fcoverage-mapping"]
         check(
             "clang",
             *flags,
             "-Itests/coverage/dpi",
             source,
-            "native/replay.c",
+            "executors/native/replay.c",
             *(["-lodbc"] if mode == "odbc" else ["-ldl"]),
             "-o",
             worker,
@@ -79,6 +79,6 @@ with tempfile.TemporaryDirectory() as tmp:
         check(
             sys.executable,
             "tests/coverage/check.py",
-            source + ",native/replay.c",
+            source + ",executors/native/replay.c",
             report,
         )

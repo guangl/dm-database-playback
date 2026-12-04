@@ -1,6 +1,6 @@
 /target/
-/csharp/bin/
-/csharp/obj/
+/executors/csharp/bin/
+/executors/csharp/obj/
 __pycache__/
 /docs/book/
 /replay.toml

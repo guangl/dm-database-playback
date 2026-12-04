@@ -1,0 +1,7 @@
+api_version = 1
+id = "@guangl/playback"
+command = "playback"
+name = "SQL playback"
+description = "Replay DuckDB SQL records against Dameng"
+version = "0.1.0"
+example = "--config replay.toml"

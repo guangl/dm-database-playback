@@ -31,6 +31,7 @@ jobs:
           cargo +stable install --locked cargo-llvm-cov --version 0.8.7
           cargo +stable llvm-cov --locked --summary-only --fail-under-lines 95
           cargo +stable run --locked -- --dameng-plugin-info
+          cargo +stable package --locked
 
   executors:
     name: Build executor entry points
@@ -44,13 +45,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y unixodbc-dev
-          cmake -S native -B target/native
+          cmake -S executors/native -B target/native
           cmake --build target/native
-          javac -d target java-jdbc/PlaybackJdbc.java
-          (cd go && go test ./... && go build -o ../target/playback-go .)
-          dotnet build csharp/Playback.csproj -c Release
-          node --check nodejs/worker.mjs
-          python3 -m py_compile python/worker.py
+          javac -d target executors/jdbc/PlaybackJdbc.java
+          (cd executors/go && go test ./... && go build -o ../../target/playback-go .)
+          dotnet build executors/csharp/Playback.csproj -c Release
+          node --check executors/nodejs/worker.mjs
+          python3 -m py_compile executors/python/worker.py
 
   docs:
     name: Build documentation
