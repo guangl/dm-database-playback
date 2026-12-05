@@ -22,6 +22,10 @@ struct BindingKey {
 }
 
 impl Record {
+    pub fn trx_id(&self) -> Option<&str> {
+        self.key.trx_id.as_deref()
+    }
+
     pub fn session(&self) -> crate::source::SourceSession {
         crate::source::SourceSession {
             scope: self.key.scope.clone(),
@@ -269,7 +273,59 @@ pub struct Execution {
     groups: Vec<Rc<[Parameter]>>,
 }
 
+fn skip_trivia(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(comment) = sql.strip_prefix("--") {
+            sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some((_, rest)) = sql
+            .strip_prefix("/*")
+            .and_then(|comment| comment.split_once("*/"))
+        {
+            sql = rest;
+        } else {
+            return sql;
+        }
+    }
+}
+
 impl Execution {
+    pub fn mode_prefix(&self, auto_commit: Option<bool>, inferred: bool) -> &'static str {
+        if auto_commit.is_none() && !inferred {
+            return "";
+        }
+        // ROLLBACK can itself be logged with trx_id=0. Preserve the old
+        // transaction until the rollback completes, including ROLLBACK TO.
+        let sql = skip_trivia(&self.sql);
+        let (verb, rest) = sql.split_at(
+            sql.find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(sql.len()),
+        );
+        if verb.eq_ignore_ascii_case("commit") || verb.eq_ignore_ascii_case("rollback") {
+            let mut tail = skip_trivia(rest);
+            if tail
+                .get(..4)
+                .is_some_and(|word| word.eq_ignore_ascii_case("work"))
+            {
+                tail = skip_trivia(&tail[4..]);
+            }
+            tail = skip_trivia(tail.strip_prefix(';').unwrap_or(tail));
+            if !tail.is_empty() {
+                return "";
+            }
+            return if verb.eq_ignore_ascii_case("commit") {
+                "C:"
+            } else {
+                "R:"
+            };
+        }
+        match auto_commit {
+            Some(true) => "A:",
+            Some(false) => "M:",
+            None => "",
+        }
+    }
+
     // Render one request at a time: a large batch retains a single SQL template.
     pub fn frames(&self) -> impl ExactSizeIterator<Item = String> + '_ {
         self.groups.iter().map(|params| {
@@ -304,7 +360,9 @@ impl Execution {
 }
 
 #[derive(Default)]
-pub struct Bindings(HashMap<BindingKey, ParameterSets>);
+// Index by file/EP/session/statement, then by transaction. Auto-commit
+// completion rows can carry 0 after PARAMS used the internal transaction ID.
+pub struct Bindings(HashMap<BindingKey, HashMap<String, ParameterSets>>);
 
 impl Bindings {
     pub fn execution(&mut self, row: Record, interface: Interface) -> Result<Option<Execution>> {
@@ -312,11 +370,18 @@ impl Bindings {
             .sql
             .filter(|s| !s.is_empty())
             .context("invalid or null SQL")?;
-        let key = row.key;
+        let mut key = row.key;
         if row.tag.as_deref().unwrap_or("").is_empty() && sql.trim_start().starts_with("PARAMS(") {
             key.validate()?;
             let group = parse(sql.trim())?;
-            self.0.entry(key).or_default().pending.push(group.into());
+            let trx = key.trx_id.take().unwrap();
+            self.0
+                .entry(key)
+                .or_default()
+                .entry(trx)
+                .or_default()
+                .pending
+                .push(group.into());
             return Ok(None);
         }
         let mut cursor = 0;
@@ -339,11 +404,26 @@ impl Bindings {
             vec![Rc::from([])]
         } else {
             key.validate()?;
-            let groups = self
-                .0
-                .get_mut(&key)
-                .context("missing PARAMS for this file, ep, sess_id, trx_id and statement")?
-                .for_execution();
+            let trx = key.trx_id.take().unwrap();
+            let missing = "missing PARAMS for this file, ep, sess_id, trx_id and statement";
+            let transactions = self.0.get_mut(&key).context(missing)?;
+            if trx.trim().parse::<i128>() == Ok(0)
+                && !transactions
+                    .get(&trx)
+                    .is_some_and(|p| !p.pending.is_empty())
+            {
+                let mut candidates = transactions.iter().filter(|(_, p)| !p.pending.is_empty());
+                if let Some((internal, _)) = candidates.next() {
+                    ensure!(
+                        candidates.next().is_none(),
+                        "ambiguous pending PARAMS for auto-commit execution"
+                    );
+                    let internal = internal.clone();
+                    let pending = transactions.remove(&internal).unwrap();
+                    transactions.insert(trx.clone(), pending);
+                }
+            }
+            let groups = transactions.get_mut(&trx).context(missing)?.for_execution();
             for (i, group) in groups.iter().enumerate() {
                 ensure!(
                     group.len() == required,

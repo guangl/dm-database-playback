@@ -9,6 +9,19 @@ python)
     export PLAYBACK_DRIVER="$out" PLAYBACK_CONNECTION='{"database":":memory:"}'
     echo 'from sqlite3 import connect' > "$out/business_driver.py"
     "${protocol[@]}" python3 -m coverage run --append executors/python/worker.py
+    cat > "$out/business_driver.py" <<'PYDRIVER'
+import sqlite3
+class Connection(sqlite3.Connection):
+    @property
+    def autoCommit(self):
+        return self.isolation_level is None
+    @autoCommit.setter
+    def autoCommit(self, on):
+        self.isolation_level = None if on else ""
+def connect(**args):
+    return sqlite3.connect(factory=Connection, **args)
+PYDRIVER
+    "${protocol[@]}" python3 -m coverage run --append executors/python/worker.py
     python3 -m coverage report --include='*/python/*.py' --fail-under=95 --precision=4
     ;;
 nodejs)

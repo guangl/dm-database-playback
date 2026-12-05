@@ -36,3 +36,8 @@ typedef unsigned short udint2;
 DPIRETURN dpi_prepare(dhstmt, sdbyte *);
 DPIRETURN dpi_bind_param(dhstmt, udint2, sdint2, sdint2, sdint2, ulength, sdint2, dpointer, slength, slength *);
 DPIRETURN dpi_exec(dhstmt);
+
+#define DSQL_ATTR_AUTOCOMMIT 102
+#define DSQL_AUTOCOMMIT_ON 1
+#define DSQL_AUTOCOMMIT_OFF 0
+DPIRETURN dpi_set_con_attr(dhcon, sdint4, dpointer, sdint4);

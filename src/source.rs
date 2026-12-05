@@ -50,9 +50,9 @@ impl Source {
             "1"
         };
         Ok(format!(
-            "SELECT json_object('record', payload, 'key', key_values, 'multiplicity', {multiplicity}) FROM (SELECT NULL::VARCHAR AS sess_id, NULL::VARCHAR AS statement, NULL::VARCHAR AS trx_id, NULL::VARCHAR AS ep, NULL::VARCHAR AS tag) defaults,
+            "SELECT json_object('record', payload, 'key', key_values, 'multiplicity', {multiplicity}) FROM (SELECT NULL::VARCHAR AS sess_id, NULL::VARCHAR AS statement, NULL::VARCHAR AS trx_id, NULL::VARCHAR AS trxid, NULL::VARCHAR AS ep, NULL::VARCHAR AS tag) defaults,
              LATERAL (SELECT row({order}) AS sort_key, json_array({order}) AS key_values,
-                json_object('sql', src.{sql}, 'tag', tag, 'sess_id', sess_id::VARCHAR, 'trx_id', trx_id::VARCHAR, 'ep', ep::VARCHAR,
+                json_object('sql', src.{sql}, 'tag', tag, 'sess_id', sess_id::VARCHAR, 'trx_id', coalesce(trx_id::VARCHAR,trxid::VARCHAR), 'ep', ep::VARCHAR,
                             'statement', statement::VARCHAR, 'scope', {scope}) AS payload FROM {table} AS src) records
              ORDER BY sort_key"
         ))
@@ -76,9 +76,22 @@ pub struct SourceSession {
 #[derive(serde::Serialize)]
 pub struct Location {
     pub input_row: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trx_id: Option<String>,
     pub sort_key: serde_json::Value,
     #[serde(flatten)]
     pub session: SourceSession,
+}
+
+impl Location {
+    pub fn auto_commit(&self) -> Option<bool> {
+        self.trx_id
+            .as_deref()?
+            .trim()
+            .parse::<i128>()
+            .ok()
+            .map(|id| id == 0)
+    }
 }
 
 /// A read-only DuckDB query. A record becomes available as soon as its row is read.
@@ -138,6 +151,7 @@ impl DuckDbRows {
             let input: Input = serde_json::from_str(&row).context("invalid DuckDB record")?;
             let location = Location {
                 input_row: self.record,
+                trx_id: input.record.trx_id().map(str::to_owned),
                 sort_key: input.key,
                 session: input.record.session(),
             };

@@ -40,6 +40,18 @@ def execute(sql, params):
 try:
     print("READY", identity, flush=True)
     for line in sys.stdin:
+        if line[1:2] == ":":
+            mode, line = line[0], line[2:]
+            if mode in ("A", "M"):
+                auto = mode == "A"
+                if hasattr(conn, "autoCommit"):
+                    conn.autoCommit = auto
+                elif hasattr(conn, "isolation_level"):  # sqlite3 DB-API
+                    conn.isolation_level = None if auto else ""
+                elif hasattr(conn, "autocommit"):
+                    conn.autocommit = auto
+                else:
+                    raise TypeError("driver has no auto-commit property")
         sql, *fields = line.rstrip("\r\n").split("\t")
         execute(bytes.fromhex(sql).decode("utf-8"), tuple(map(parameter, fields)))
         print("OK", flush=True)

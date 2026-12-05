@@ -16,12 +16,16 @@ def run_driver(binary, driver, work):
 
     db = work / "input.duckdb"
     subprocess.run(["duckdb", str(db), "-c", f"""
-        create table events as select 1 trx_id, 1 statement, * from (values
-        (1,'A','insert into {table}(k) values(1)'),
-        (2,'B','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,2),(1,VARCHAR,NULL),(2,BLOB,0x00FF)}}'),
-        (3,'B','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,2),(1,VARCHAR,NULL),(2,BLOB,0x00FF)}}'),
-        (4,'B','insert into {table} values(?,?,?)'),
-        (5,'A','rollback'),(6,'B','commit')) t(seq,sess_id,sql)
+        create table events as select 1 statement, * from (values
+        (0,0,'A','insert into {table}(k) values(0)'),
+        (1,11,'A','insert into {table}(k) values(1)'),
+        (2,12,'B','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,2),(1,VARCHAR,NULL),(2,BLOB,0x00FF)}}'),
+        (3,12,'B','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,2),(1,VARCHAR,NULL),(2,BLOB,0x00FF)}}'),
+        (4,12,'B','insert into {table} values(?,?,?)'),
+        (5,0,'A','rollback'),(6,12,'B','commit'),
+        (7,19,'A','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,4)}}'),
+        (8,0,'A','insert into {table}(k) values(?)'),
+        (9,20,'A','insert into {table}(k) values(9)'),(10,20,'A','rollback')) t(seq,trx_id,sess_id,sql)
     """], check=True)
     config = work / "replay.toml"
 
@@ -39,7 +43,7 @@ user_env="DM_REPLAY_USER"
 password_env="DM_REPLAY_PASSWORD"
 [replay]
 session_mode="source"
-auto_commit=false
+auto_commit=true
 connect_timeout_ms=30000
 statement_timeout_ms=15000
 ''', encoding="utf-8")
@@ -53,10 +57,10 @@ statement_timeout_ms=15000
     verify("create")
     try:
         out = subprocess.run(cmd, text=True, capture_output=True, check=True)
-        assert out.stdout.strip() == "completed: 4 records (5 executions)", out.stdout
+        assert out.stdout.strip() == "completed: 8 records (9 executions)", out.stdout
         version = verify("verify")
         assert version and version in out.stderr and str(driver) in out.stderr, out.stderr
-        print(f"{driver.name}: {version}; 4 records, 5 executions, 2 persisted rows", flush=True)
+        print(f"{driver.name}: {version}; 8 records, 9 executions, 4 persisted rows", flush=True)
         return version
     finally:
         verify("drop")

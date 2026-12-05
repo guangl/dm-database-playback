@@ -27,8 +27,10 @@ fn rows(config: &Config, check: bool) -> Result<DuckDbRows> {
 pub async fn check(config: &Config) -> Result<()> {
     let mut rows = rows(config, true)?;
     let mut sessions = HashSet::new();
+    let (mut automatic, mut manual, mut unspecified) = (0_u64, 0_u64, 0_u64);
     let (mut records, mut executions, mut unidentified) = (0, 0, 0);
     while let Some((location, record)) = rows.next(records).await.with_context(|| format!("check stopped after {records} records, {executions} executions, {} identified source sessions", sessions.len()))? {
+        match location.auto_commit() {Some(true)=>automatic+=1,Some(false)=>manual+=1,None=>unspecified+=1};
         if location
             .session
             .sess_id
@@ -43,7 +45,7 @@ pub async fn check(config: &Config) -> Result<()> {
         executions += record.frames().len();
     }
     println!(
-        "checked: {records} records, {executions} executions, {} identified source sessions, {unidentified} records without session id; session mode: {:?}",
+        "checked: {records} records, {executions} executions, {} identified source sessions, {unidentified} records without session id; session mode: {:?}; transaction records: {automatic} auto-commit, {manual} manual, {unspecified} unspecified",
         sessions.len(),
         config.replay.session_mode
     );
@@ -143,15 +145,18 @@ async fn replay(config: &Config, journal: &mut Journal) -> Result<(u64, u64)> {
         let row = count + 1;
         let frames = record.frames();
         let groups = frames.len();
+        let auto_commit = location.auto_commit();
+        let prefix = record.mode_prefix(auto_commit, session.inferred_transaction_mode);
+        session.inferred_transaction_mode |= auto_commit.is_some();
         for (i, frame) in frames.enumerate() {
             let group = i + 1;
             let started = Instant::now();
-            let event = |status: &str| json!({"status":status,"location":location,"record":row,"group":group,"groups":groups,"elapsed_ms":started.elapsed().as_millis()});
+            let event = |status: &str| json!({"status":status,"location":location,"source_auto_commit":auto_commit,"record":row,"group":group,"groups":groups,"elapsed_ms":started.elapsed().as_millis()});
             journal.event(|| event("dispatching"))?;
             if let Err(error) = bounded(
                 config.replay.statement_timeout_ms,
                 "statement",
-                session.execute(&frame),
+                session.execute(prefix, &frame),
             )
             .await
             {

@@ -19,6 +19,7 @@ static void *library;
 #define DECLARE(name) static __typeof__(&dpi_##name) fn_##name;
 REQUIRED(DECLARE)
 DECLARE(get_con_attr)
+DECLARE(set_con_attr)
 static dhcon connection;
 
 static int load_library(const char *path) {
@@ -32,6 +33,7 @@ static int load_library(const char *path) {
 #define LOAD(name) fn_##name = (__typeof__(fn_##name))resolve("dpi_" #name); \
     if (!fn_##name) { fprintf(stderr, "missing dpi_%s in %s\n", #name, path); return 1; }
     REQUIRED(LOAD)
+    fn_set_con_attr = (__typeof__(fn_set_con_attr))resolve("dpi_set_con_attr");
     fn_get_con_attr = (__typeof__(fn_get_con_attr))resolve("dpi_get_con_attr");
     return 0;
 }
@@ -44,6 +46,13 @@ static int failed(DPIRETURN rc, sdint2 type, dhandle handle, const char *operati
     if (handle) fn_get_diag_rec(type, handle, 1, &code, message, sizeof(message)-1, &len);
     fprintf(stderr, "%s returned %d (DM %d): %s\n", operation, rc, code, (char *)message);
     return 1;
+}
+
+static int set_auto(int on) {
+    if (!fn_set_con_attr) { fputs("missing dpi_set_con_attr", stderr); return 1; }
+    return failed(fn_set_con_attr(connection, DSQL_ATTR_AUTOCOMMIT,
+        on ? (dpointer)DSQL_AUTOCOMMIT_ON : (dpointer)DSQL_AUTOCOMMIT_OFF, 0),
+        DSQL_HANDLE_DBC, connection, "dpi_set_con_attr");
 }
 
 static int execute(const char *sql, const replay_param *params, size_t count) {
@@ -89,7 +98,7 @@ int main(void) {
         version[0] = 0;
 #endif
     printf("READY %s %s\n", path, version);
-    result = replay_stream(execute);
+    result = replay_stream(execute, set_auto);
     if (failed(fn_logout(connection), DSQL_HANDLE_DBC, connection, "dpi_logout")) result = 1;
 free_con:
     if (!DSQL_SUCCEEDED(fn_free_con(connection))) result = 1;

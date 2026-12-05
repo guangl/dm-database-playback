@@ -16,14 +16,16 @@ class Verify {
                 case "drop" -> statement.execute("DROP TABLE " + table);
                 case "verify" -> {
                     try (var rows = statement.executeQuery("SELECT k,v,b FROM " + table)) {
-                        int count = 0;
+                        int count = 0, firstAuto = 0, lastAuto = 0;
                         while (rows.next()) {
+                            if (rows.getInt(1) == 0) { firstAuto++; continue; }
+                            if (rows.getInt(1) == 4) { lastAuto++; continue; }
                             if (rows.getInt(1) != 2 || rows.getString(2) != null ||
                                 !"00ff".equals(HexFormat.of().formatHex(rows.getBytes(3))))
                                 throw new AssertionError("unexpected persisted row");
                             count++;
                         }
-                        if (count != 2) throw new AssertionError("expected two duplicate rows, got " + count);
+                        if (firstAuto != 1 || lastAuto != 1 || count != 2) throw new AssertionError("expected two duplicate rows, got " + count);
                     }
                     System.out.println(db.getMetaData().getDriverVersion());
                 }

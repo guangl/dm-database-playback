@@ -19,6 +19,12 @@ static int failed(SQLRETURN rc, SQLSMALLINT type, SQLHANDLE handle, const char *
     return 1;
 }
 
+static int set_auto(int on) {
+    return failed(SQLSetConnectAttr(connection, SQL_ATTR_AUTOCOMMIT,
+        on ? (SQLPOINTER)SQL_AUTOCOMMIT_ON : (SQLPOINTER)SQL_AUTOCOMMIT_OFF, 0),
+        SQL_HANDLE_DBC, connection, "SQLSetConnectAttr AUTOCOMMIT");
+}
+
 static int execute(const char *sql, const replay_param *params, size_t count) {
     SQLHSTMT stmt;
     if (failed(SQLAllocHandle(SQL_HANDLE_STMT, connection, &stmt), SQL_HANDLE_DBC, connection, "SQLAllocHandle")) return 1;
@@ -62,7 +68,7 @@ int main(void) {
     const char *source = getenv("PLAYBACK_DRIVER");
     if (!source) source = getenv("PLAYBACK_DSN");
     printf("READY %s %s %s\n", name, version, source ? source : "");
-    result = replay_stream(execute);
+    result = replay_stream(execute, set_auto);
     if (failed(SQLDisconnect(connection), SQL_HANDLE_DBC, connection, "SQLDisconnect")) result = 1;
 done:
     if (connection != SQL_NULL_HDBC) SQLFreeHandle(SQL_HANDLE_DBC, connection);

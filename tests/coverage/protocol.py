@@ -50,7 +50,23 @@ def run(command, statements=STATEMENTS, env=None, error=None, raw=None):
         ), lines
 
 
+def transactions(command, env=None):
+    actions = [
+        ("A", "create table mode_values(n int)"),
+        ("M", "insert into mode_values values(1)"),
+        ("R", "rollback"),
+        ("A", "insert into mode_values values(2)"),
+        ("M", "insert into mode_values values(3)"),
+        ("C", "commit"),
+        ("A", "create table mode_check(n int check(n=5))"),
+        ("A", "insert into mode_check select sum(n) from mode_values"),
+    ]
+    payload = "".join(mode + ":" + sql.encode().hex() + "\n" for mode,sql in actions)
+    run(command, actions, env, raw=payload)
+
+
 if __name__ == "__main__":
     run(sys.argv[1:])
+    transactions(sys.argv[1:])
     invalid = "select ?".encode().hex() + "\tZ\n"
     run(sys.argv[1:], raw=invalid, error="invalid parameter frame")

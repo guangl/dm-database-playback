@@ -193,7 +193,7 @@ fn interleaved_transactions_and_endpoints_use_their_own_bindings() {
         (6,1,10,'insert into observed values(?)'),
         (7,0,20,'insert into observed values(?)'),
         (8,0,10,'insert into observed values(?)'),
-        (9,0,30,'insert into observed values(?)')
+        (9,0,10,'commit'),(10,0,30,'insert into observed values(?)')
         ) t(seq,ep,trx_id,sql)
     "#,
     );
@@ -201,7 +201,7 @@ fn interleaved_transactions_and_endpoints_use_their_own_bindings() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
-        err.contains("input row 9, 5 acknowledged") && err.contains("missing PARAMS"),
+        err.contains("input row 10, 6 acknowledged") && err.contains("missing PARAMS"),
         "{err}"
     );
     let result = Command::new(if cfg!(windows) { "python" } else { "python3" })
@@ -253,7 +253,7 @@ fn one_execution_record_applies_each_pending_group_once_in_log_order() {
         (8,20,'insert into observed values(?)'),
         (9,10,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,11)}'),
         (10,10,'insert into observed values(?)'),
-        (11,10,'insert into observed values(?)')
+        (11,10,'insert into observed values(?)'),(12,10,'commit')
         ) r(seq,trx_id,sql)"#,
     );
     let out = replay(dir.path());
@@ -264,7 +264,7 @@ fn one_execution_record_applies_each_pending_group_once_in_log_order() {
     );
     assert_eq!(
         String::from_utf8(out.stdout).unwrap().trim(),
-        "completed: 6 records (8 executions)"
+        "completed: 7 records (9 executions)"
     );
     assert_eq!(observed_values(dir.path()), "[7, 9, 7, 7, 100, 11, 11]");
 }
@@ -279,7 +279,7 @@ fn batch_errors_report_the_group_and_stop_at_the_last_acknowledgement() {
             "[]",
         ),
     ] {
-        let dir = fixture(&format!("create table events as select 0 ep, 's' sess_id, 'stmt' statement, 10 trx_id, * from (values
+        let dir = fixture(&format!("create table events as select 0 ep, 's' sess_id, 'stmt' statement, 0 trx_id, * from (values
             (1,'create table observed(v int unique)'),
             (2,'PARAMS(SEQNO, TYPE, DATA)={{(0,INT,7)}}'),
             (3,'PARAMS(SEQNO, TYPE, DATA)={{{second}}}'),
@@ -443,4 +443,26 @@ fn deadlines_leave_incomplete_journal() {
             setting.starts_with("statement")
         );
     }
+}
+
+#[test]
+fn auto_commit_uses_pending_internal_bindings_and_survives_later_rollback() {
+    let dir = fixture("create table events as select 1 as statement, 's' sess_id, * from (values
+        (1,0,'create table observed(v int)'),(2,71,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,7)}'),
+        (3,71,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,8)}'),(4,0,'insert into observed values(?)'),
+        (5,72,'insert into observed values(9)'),(6,0,'/* trace */ rollback /* txn */; -- completed'),(7,73,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,10)}'),
+        (8,0,'insert into observed values(?)'),(9,74,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,11)}'),
+        (10,75,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,12)}'),(11,0,'insert into observed values(?)')) t(seq,trxid,sql)");
+    let result = invoke(dir.path(), &["--report", "events.jsonl"]);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("ambiguous pending PARAMS"));
+    assert_eq!(observed_values(dir.path()), "[7, 8, 10]");
+    let log = fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+    let modes: Vec<_> = log
+        .lines()
+        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+        .filter(|v| v["status"] == "acknowledged")
+        .map(|v| v["source_auto_commit"].as_bool().unwrap())
+        .collect();
+    assert_eq!(modes, [true, true, true, false, true, true]);
 }

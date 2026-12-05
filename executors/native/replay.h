@@ -8,5 +8,5 @@ typedef struct {
 } replay_param;
 
 typedef int (*replay_execute)(const char *sql, const replay_param *params, size_t count);
-int replay_stream(replay_execute execute);
+int replay_stream(replay_execute execute, int (*set_auto)(int));
 #endif

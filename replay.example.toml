@@ -16,6 +16,6 @@ connection_env = "DM_REPLAY_CONNECTION"
 
 [replay]
 session_mode = "single"  # "source" opens one connection per source session
-# auto_commit = false    # JDBC only; omit to keep the driver's setting
+# auto_commit = false    # JDBC initial setting; numeric source trx_id takes precedence
 # connect_timeout_ms = 30000
 # statement_timeout_ms = 60000

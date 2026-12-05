@@ -7,6 +7,7 @@ use tokio::{
 
 /// Owns one executor connection from READY to the final exit status.
 pub struct Session {
+    pub inferred_transaction_mode: bool,
     child: Child,
     requests: ChildStdin,
     responses: Lines<BufReader<ChildStdout>>,
@@ -23,6 +24,7 @@ impl Session {
         let requests = child.stdin.take().expect("piped executor stdin");
         let responses = BufReader::new(child.stdout.take().expect("piped executor stdout")).lines();
         let mut session = Self {
+            inferred_transaction_mode: false,
             child,
             requests,
             responses,
@@ -43,7 +45,8 @@ impl Session {
             .context("executor exited before acknowledgement (see stderr)")
     }
 
-    pub async fn execute(&mut self, frame: &str) -> Result<()> {
+    pub async fn execute(&mut self, prefix: &str, frame: &str) -> Result<()> {
+        self.requests.write_all(prefix.as_bytes()).await?;
         self.requests.write_all(frame.as_bytes()).await?;
         self.requests.write_all(b"\n").await?;
         self.requests.flush().await?;
