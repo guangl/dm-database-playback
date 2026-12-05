@@ -15,7 +15,12 @@ const driver = loaded.default ?? loaded;
 const connection = await driver.getConnection(JSON.parse(process.env.PLAYBACK_CONNECTION));
 try {
     console.log('READY', name, entry, driver.versionString ?? '');
-    for await (const line of createInterface({input:process.stdin, crlfDelay:Infinity})) {
+    let autoCommit;
+    for await (let line of createInterface({input:process.stdin, crlfDelay:Infinity})) {
+        if (line[1] === ':') {
+            if (line[0] === 'A' || line[0] === 'M') autoCommit = line[0] === 'A';
+            line = line.slice(2);
+        }
         const [query, ...fields] = line.split('\t');
         const sql = Buffer.from(query, 'hex').toString('utf8');
         const parameters = fields.map(field => {
@@ -25,7 +30,8 @@ try {
             if (field.startsWith('S')) return bytes.toString('utf8');
             throw new Error('invalid parameter frame');
         });
-        if (parameters.length) await connection.execute(sql, parameters);
+        if (autoCommit !== undefined) await connection.execute(sql, parameters, {autoCommit});
+        else if (parameters.length) await connection.execute(sql, parameters);
         else await connection.execute(sql);
         console.log('OK');
     }

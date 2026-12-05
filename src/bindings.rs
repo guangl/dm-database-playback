@@ -1,5 +1,5 @@
 //! Correlate sqllog2db PARAMS records and build positional driver requests.
-use crate::config::Interface;
+use crate::config::{Interface, OmittedLob};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use std::{collections::HashMap, fmt::Write, ops::Range, rc::Rc};
@@ -19,6 +19,24 @@ struct BindingKey {
     sess_id: Option<String>,
     trx_id: Option<String>,
     statement: Option<String>,
+}
+
+impl Record {
+    pub fn statement(&self) -> Option<&str> {
+        self.key.statement.as_deref()
+    }
+
+    pub fn trx_id(&self) -> Option<&str> {
+        self.key.trx_id.as_deref()
+    }
+
+    pub fn session(&self) -> crate::source::SourceSession {
+        crate::source::SourceSession {
+            scope: self.key.scope.clone(),
+            ep: self.key.ep.clone(),
+            sess_id: self.key.sess_id.clone(),
+        }
+    }
 }
 
 impl BindingKey {
@@ -97,7 +115,7 @@ fn parameter(kind: &str, value: &str, quoted: bool) -> Result<Parameter> {
     let binary = matches!(kind.as_str(), "BINARY" | "VARBINARY" | "BLOB" | "IMAGE");
     let cast = match kind.as_str() {
         "CHAR" | "VARCHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR" | "NVARCHAR2" | "TEXT" | "CLOB"
-        | "NULL" => None,
+        | "NCLOB" | "NULL" => None,
         _ if binary => None,
         "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BIT" | "REAL" | "FLOAT"
         | "DOUBLE" | "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" => Some(kind),
@@ -129,7 +147,70 @@ fn parameter(kind: &str, value: &str, quoted: bool) -> Result<Parameter> {
     Ok(Parameter { frame, cast })
 }
 
-fn parse(sql: &str) -> Result<Vec<Parameter>> {
+#[derive(Debug)]
+pub struct OmittedValues(pub Vec<(usize, String)>);
+impl std::fmt::Display for OmittedValues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LOB data omitted from log at {:?}", self.0)
+    }
+}
+impl std::error::Error for OmittedValues {}
+
+// Some trace producers include literal, unescaped quotes inside a text value.
+fn quoted_parameter(text: &str) -> Result<(String, &str)> {
+    let boundary = |end: usize| {
+        let Some(tail) = text[end..].trim_start().strip_prefix(')') else {
+            return false;
+        };
+        let tail = tail.trim_start();
+        if tail.is_empty() {
+            return true;
+        }
+        let Some((seq, _)) = tail
+            .strip_prefix(',')
+            .and_then(|s| s.trim_start().strip_prefix('('))
+            .and_then(|s| s.split_once(','))
+        else {
+            return false;
+        };
+        seq.trim().parse::<usize>().is_ok()
+    };
+    if let Some(end) = quoted_end(text, b'\'')
+        && boundary(end)
+    {
+        return Ok((
+            text[1..end - 1].replace("''", "'"),
+            text[end..].trim_start(),
+        ));
+    }
+    let end = text[1..]
+        .match_indices('\'')
+        .map(|(offset, _)| offset + 2)
+        .find(|&end| boundary(end))
+        .context("unterminated PARAMS string or invalid entry boundary")?;
+    ensure!(
+        !text[1..end - 1]
+            .match_indices(')')
+            .any(|(i, _)| boundary(i + 1)),
+        "ambiguous PARAMS text crossing an entry boundary"
+    );
+    Ok((text[1..end - 1].to_owned(), text[end..].trim_start()))
+}
+
+#[derive(Debug)]
+pub struct UnavailableGroups(pub Vec<(usize, u64)>);
+impl std::fmt::Display for UnavailableGroups {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "unavailable PARAMS for groups and input rows {:?}",
+            self.0
+        )
+    }
+}
+impl std::error::Error for UnavailableGroups {}
+
+fn parse(sql: &str, policy: OmittedLob) -> Result<(Vec<Parameter>, usize)> {
     let (header, body) = sql.split_once("={").context("invalid PARAMS header")?;
     ensure!(
         header.split_whitespace().collect::<String>() == "PARAMS(SEQNO,TYPE,DATA)",
@@ -140,6 +221,7 @@ fn parse(sql: &str) -> Result<Vec<Parameter>> {
         .context("unterminated PARAMS")?
         .trim();
     let mut entries = Vec::new();
+    let mut omitted = Vec::new();
     while !body.is_empty() {
         let (seq, rest) = body
             .strip_prefix('(')
@@ -150,16 +232,28 @@ fn parse(sql: &str) -> Result<Vec<Parameter>> {
         let rest = rest.trim_start();
         let quoted = rest.starts_with('\'');
         let (value, rest) = if quoted {
-            let end = quoted_end(rest, b'\'').context("unterminated PARAMS string")?;
-            (
-                rest[1..end - 1].replace("''", "'"),
-                rest[end..].trim_start(),
-            )
+            quoted_parameter(rest)?
         } else {
             let end = rest.find(')').context("unterminated PARAMS entry")?;
             (rest[..end].trim().to_owned(), &rest[end..])
         };
-        entries.push((seq, parameter(kind.trim(), &value, quoted)?));
+        let kind = kind.trim().to_ascii_uppercase();
+        if !quoted
+            && value.is_empty()
+            && matches!(kind.as_str(), "BLOB" | "IMAGE" | "CLOB" | "NCLOB" | "TEXT")
+        {
+            let binary = matches!(kind.as_str(), "BLOB" | "IMAGE");
+            entries.push((
+                seq,
+                Parameter {
+                    frame: if binary { "B" } else { "S" }.to_owned(),
+                    cast: None,
+                },
+            ));
+            omitted.push((seq, kind));
+        } else {
+            entries.push((seq, parameter(&kind, &value, quoted)?));
+        }
         body = rest
             .strip_prefix(')')
             .context("invalid PARAMS entry")?
@@ -173,6 +267,7 @@ fn parse(sql: &str) -> Result<Vec<Parameter>> {
             .trim_start();
         ensure!(!body.is_empty(), "trailing PARAMS separator");
     }
+
     entries.sort_unstable_by_key(|(seq, _)| *seq);
     ensure!(
         entries
@@ -181,7 +276,10 @@ fn parse(sql: &str) -> Result<Vec<Parameter>> {
             .all(|(index, (seq, _))| index == *seq),
         "duplicate or missing SEQNO"
     );
-    Ok(entries.into_iter().map(|(_, p)| p).collect())
+    if policy == OmittedLob::Error && !omitted.is_empty() {
+        return Err(OmittedValues(omitted).into());
+    }
+    Ok((entries.into_iter().map(|(_, p)| p).collect(), omitted.len()))
 }
 
 /// Skip quoted SQL and comments. Return the byte range and optional zero-based ordinal.
@@ -235,16 +333,18 @@ fn next_marker(
     Ok(None)
 }
 
+type ParameterGroup = Result<Rc<[Parameter]>, u64>;
+
 #[derive(Default)]
 struct ParameterSets {
-    pending: Vec<Rc<[Parameter]>>,
-    last: Option<Rc<[Parameter]>>,
+    pending: Vec<ParameterGroup>,
+    last: Option<ParameterGroup>,
 }
 
 impl ParameterSets {
-    fn for_execution(&mut self) -> Vec<Rc<[Parameter]>> {
+    fn for_execution(&mut self) -> Vec<ParameterGroup> {
         if let Some(last) = self.pending.last() {
-            self.last = Some(Rc::clone(last));
+            self.last = Some(last.clone());
             std::mem::take(&mut self.pending)
         } else {
             self.last.iter().cloned().collect()
@@ -259,7 +359,59 @@ pub struct Execution {
     groups: Vec<Rc<[Parameter]>>,
 }
 
+fn skip_trivia(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(comment) = sql.strip_prefix("--") {
+            sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
+        } else if let Some((_, rest)) = sql
+            .strip_prefix("/*")
+            .and_then(|comment| comment.split_once("*/"))
+        {
+            sql = rest;
+        } else {
+            return sql;
+        }
+    }
+}
+
 impl Execution {
+    pub fn mode_prefix(&self, auto_commit: Option<bool>, inferred: bool) -> &'static str {
+        if auto_commit.is_none() && !inferred {
+            return "";
+        }
+        // ROLLBACK can itself be logged with trx_id=0. Preserve the old
+        // transaction until the rollback completes, including ROLLBACK TO.
+        let sql = skip_trivia(&self.sql);
+        let (verb, rest) = sql.split_at(
+            sql.find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(sql.len()),
+        );
+        if verb.eq_ignore_ascii_case("commit") || verb.eq_ignore_ascii_case("rollback") {
+            let mut tail = skip_trivia(rest);
+            if tail
+                .get(..4)
+                .is_some_and(|word| word.eq_ignore_ascii_case("work"))
+            {
+                tail = skip_trivia(&tail[4..]);
+            }
+            tail = skip_trivia(tail.strip_prefix(';').unwrap_or(tail));
+            if !tail.is_empty() {
+                return "";
+            }
+            return if verb.eq_ignore_ascii_case("commit") {
+                "C:"
+            } else {
+                "R:"
+            };
+        }
+        match auto_commit {
+            Some(true) => "A:",
+            Some(false) => "M:",
+            None => "",
+        }
+    }
+
     // Render one request at a time: a large batch retains a single SQL template.
     pub fn frames(&self) -> impl ExactSizeIterator<Item = String> + '_ {
         self.groups.iter().map(|params| {
@@ -294,19 +446,51 @@ impl Execution {
 }
 
 #[derive(Default)]
-pub struct Bindings(HashMap<BindingKey, ParameterSets>);
+// Index by file/EP/session/statement, then by transaction. Auto-commit
+// completion rows can carry 0 after PARAMS used the internal transaction ID.
+pub struct Bindings {
+    statements: HashMap<BindingKey, HashMap<String, ParameterSets>>,
+    omitted_lob: OmittedLob,
+    pub empty_lob_values: usize,
+}
 
 impl Bindings {
-    pub fn execution(&mut self, row: Record, interface: Interface) -> Result<Option<Execution>> {
+    pub fn new(omitted_lob: OmittedLob) -> Self {
+        Self {
+            omitted_lob,
+            ..Self::default()
+        }
+    }
+    pub fn execution(
+        &mut self,
+        row: Record,
+        interface: Interface,
+        input_row: u64,
+    ) -> Result<Option<Execution>> {
         let sql = row
             .sql
             .filter(|s| !s.is_empty())
             .context("invalid or null SQL")?;
-        let key = row.key;
+        let mut key = row.key;
         if row.tag.as_deref().unwrap_or("").is_empty() && sql.trim_start().starts_with("PARAMS(") {
             key.validate()?;
-            let group = parse(sql.trim())?;
-            self.0.entry(key).or_default().pending.push(group.into());
+            let trx = key.trx_id.take().unwrap();
+            let params = self
+                .statements
+                .entry(key)
+                .or_default()
+                .entry(trx)
+                .or_default();
+            match parse(sql.trim(), self.omitted_lob) {
+                Ok((group, omitted)) => {
+                    self.empty_lob_values += omitted;
+                    params.pending.push(Ok(group.into()));
+                }
+                Err(e) => {
+                    params.pending.push(Err(input_row));
+                    return Err(e);
+                }
+            }
             return Ok(None);
         }
         let mut cursor = 0;
@@ -329,11 +513,35 @@ impl Bindings {
             vec![Rc::from([])]
         } else {
             key.validate()?;
-            let groups = self
-                .0
-                .get_mut(&key)
-                .context("missing PARAMS for this file, ep, sess_id, trx_id and statement")?
-                .for_execution();
+            let trx = key.trx_id.take().unwrap();
+            let missing = "missing PARAMS for this file, ep, sess_id, trx_id and statement";
+            let transactions = self.statements.get_mut(&key).context(missing)?;
+            if trx.trim().parse::<i128>() == Ok(0)
+                && !transactions
+                    .get(&trx)
+                    .is_some_and(|p| !p.pending.is_empty())
+            {
+                let mut candidates = transactions.iter().filter(|(_, p)| !p.pending.is_empty());
+                if let Some((internal, _)) = candidates.next() {
+                    ensure!(
+                        candidates.next().is_none(),
+                        "ambiguous pending PARAMS for auto-commit execution"
+                    );
+                    let internal = internal.clone();
+                    let pending = transactions.remove(&internal).unwrap();
+                    transactions.insert(trx.clone(), pending);
+                }
+            }
+            let groups = transactions.get_mut(&trx).context(missing)?.for_execution();
+            let unavailable: Vec<_> = groups
+                .iter()
+                .enumerate()
+                .filter_map(|(i, group)| group.as_ref().err().map(|row| (i + 1, *row)))
+                .collect();
+            if !unavailable.is_empty() {
+                return Err(UnavailableGroups(unavailable).into());
+            }
+            let groups: Vec<_> = groups.into_iter().flatten().collect();
             for (i, group) in groups.iter().enumerate() {
                 ensure!(
                     group.len() == required,
@@ -387,7 +595,11 @@ mod tests {
             "(0,INT,0),",
         ] {
             assert!(
-                parse(&format!("PARAMS(SEQNO, TYPE, DATA)={{{input}}}")).is_err(),
+                parse(
+                    &format!("PARAMS(SEQNO, TYPE, DATA)={{{input}}}"),
+                    OmittedLob::Error
+                )
+                .is_err(),
                 "{input}"
             );
         }
@@ -413,6 +625,7 @@ mod tests {
                 "a",
             ),
             interface,
+            1,
         )
         .unwrap();
         for (scope, sql) in [
@@ -421,10 +634,10 @@ mod tests {
             ("a", "select :0"),
             ("a", "select :1,?"),
         ] {
-            assert!(b.execution(row(sql, scope), interface).is_err());
+            assert!(b.execution(row(sql, scope), interface, 2).is_err());
         }
         let frame = b
-            .execution(row("select :2,:1 as \"?\", ':8'", "a"), interface)
+            .execution(row("select :2,:1 as \"?\", ':8'", "a"), interface, 3)
             .unwrap()
             .unwrap();
         assert_eq!(

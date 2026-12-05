@@ -3,7 +3,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from protocol import run, STATEMENTS
+from protocol import transactions, run, STATEMENTS
 
 
 def check(*cmd):
@@ -57,6 +57,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 env={**env, "PLAYBACK_CONNECTION": "DSN=missing"},
                 error="SQLDriverConnect",
             )
+        transactions([worker], env)
+        run([worker], ["", ""], env, raw="M:" + "select 1".encode().hex() + "\nM:"
+            + "select 2".encode().hex() + "\n")
         run([worker], STATEMENTS + ["select '" + "x" * 5000 + "'"], env)
         run([worker], ["invalid SQL"], env, error="returned")
         run([worker], env=env, raw="XX\n", error="invalid SQL frame")

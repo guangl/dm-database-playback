@@ -57,3 +57,9 @@ DPIRETURN dpi_get_con_attr(dhcon h, sdint4 a, dpointer v, sdint4 b, sdint4 *l) {
   *l = snprintf(v, b, "fixture SQLite %s", sqlite3_libversion());
   return 0;
 }
+
+DPIRETURN dpi_set_con_attr(dhcon h, sdint4 a, dpointer v, sdint4 len) {
+  if (a != DSQL_ATTR_AUTOCOMMIT) return -1;
+  if ((v != NULL) == sqlite3_get_autocommit(h)) return 0;
+  return sqlite3_exec(h, v ? "COMMIT" : "BEGIN", 0, 0, 0);
+}

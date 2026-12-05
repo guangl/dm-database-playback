@@ -12,6 +12,52 @@ import (
 	"strings"
 )
 
+// database/sql exposes transaction handles rather than an auto-commit switch.
+type transactionSession struct {
+	conn *sql.Conn
+	tx   *sql.Tx
+}
+
+func (s *transactionSession) finish(commit bool) error {
+	tx := s.tx
+	s.tx = nil
+	if commit {
+		return tx.Commit()
+	}
+	return tx.Rollback()
+}
+
+func (s *transactionSession) execute(ctx context.Context, mode byte, query string, args []any) error {
+	if s.tx != nil {
+		switch mode {
+		case 'C', 'R':
+			return s.finish(mode == 'C')
+		case 'A':
+			if err := s.finish(true); err != nil {
+				return err
+			}
+		}
+	}
+	if s.tx == nil && (mode == 'M' || mode == 'A') {
+		tx, err := s.conn.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		s.tx = tx
+	}
+	if s.tx == nil {
+		_, err := s.conn.ExecContext(ctx, query, args...)
+		return err
+	}
+	if _, err := s.tx.ExecContext(ctx, query, args...); err != nil {
+		return err
+	}
+	if mode == 'A' {
+		return s.finish(true)
+	}
+	return nil
+}
+
 func run() (err error) {
 	path := os.Getenv("PLAYBACK_DRIVER")
 	p, err := plugin.Open(path)
@@ -54,6 +100,12 @@ func run() (err error) {
 		return err
 	}
 	fmt.Println("READY", path, *version)
+	session := transactionSession{conn: conn}
+	defer func() {
+		if session.tx != nil {
+			_ = session.finish(false)
+		}
+	}()
 	in := bufio.NewReader(os.Stdin)
 	for {
 		line, err := in.ReadString('\n')
@@ -62,6 +114,10 @@ func run() (err error) {
 		}
 		if err != nil {
 			return err
+		}
+		var mode byte
+		if len(line) > 1 && line[1] == ':' {
+			mode, line = line[0], line[2:]
 		}
 		fields := strings.Split(strings.TrimRight(line, "\r\n"), "\t")
 		sqlText, err := hex.DecodeString(fields[0])
@@ -89,7 +145,7 @@ func run() (err error) {
 				return fmt.Errorf("invalid parameter frame")
 			}
 		}
-		if _, err = conn.ExecContext(ctx, string(sqlText), args...); err != nil {
+		if err = session.execute(ctx, mode, string(sqlText), args); err != nil {
 			return err
 		}
 		fmt.Println("OK")

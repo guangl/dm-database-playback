@@ -19,7 +19,21 @@ static int failed(SQLRETURN rc, SQLSMALLINT type, SQLHANDLE handle, const char *
     return 1;
 }
 
-static int execute(const char *sql, const replay_param *params, size_t count) {
+static int auto_commit = -1;
+
+static int set_auto(int on) {
+    if (auto_commit == on) return 0;
+    if (failed(SQLSetConnectAttr(connection, SQL_ATTR_AUTOCOMMIT,
+        on ? (SQLPOINTER)SQL_AUTOCOMMIT_ON : (SQLPOINTER)SQL_AUTOCOMMIT_OFF, 0),
+        SQL_HANDLE_DBC, connection, "SQLSetConnectAttr AUTOCOMMIT")) return 1;
+    auto_commit = on;
+    return 0;
+}
+
+static int execute(int mode, const char *sql, const replay_param *params, size_t count) {
+    if (auto_commit == 0 && (mode == 'C' || mode == 'R'))
+        return failed(SQLEndTran(SQL_HANDLE_DBC, connection, mode == 'C' ? SQL_COMMIT : SQL_ROLLBACK),
+                      SQL_HANDLE_DBC, connection, "SQLEndTran");
     SQLHSTMT stmt;
     if (failed(SQLAllocHandle(SQL_HANDLE_STMT, connection, &stmt), SQL_HANDLE_DBC, connection, "SQLAllocHandle")) return 1;
     SQLLEN *lengths = count ? calloc(count, sizeof(*lengths)) : NULL;
@@ -62,7 +76,9 @@ int main(void) {
     const char *source = getenv("PLAYBACK_DRIVER");
     if (!source) source = getenv("PLAYBACK_DSN");
     printf("READY %s %s %s\n", name, version, source ? source : "");
-    result = replay_stream(execute);
+    result = replay_stream(execute, set_auto);
+    if (auto_commit == 0 && failed(SQLEndTran(SQL_HANDLE_DBC, connection, SQL_ROLLBACK),
+                                   SQL_HANDLE_DBC, connection, "SQLEndTran at close")) result = 1;
     if (failed(SQLDisconnect(connection), SQL_HANDLE_DBC, connection, "SQLDisconnect")) result = 1;
 done:
     if (connection != SQL_NULL_HDBC) SQLFreeHandle(SQL_HANDLE_DBC, connection);

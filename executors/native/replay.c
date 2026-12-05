@@ -22,7 +22,13 @@ static int decode(char *field, size_t *length) {
     return 0;
 }
 
-static int dispatch(char *line, replay_execute execute) {
+static int dispatch(char *line, replay_execute execute, int (*set_auto)(int)) {
+    int mode = 0;
+    if (line[0] && line[1] == ':') {
+        mode = line[0];
+        if ((line[0] == 'A' || line[0] == 'M') && set_auto(line[0] == 'A')) return 1;
+        line += 2;
+    }
     size_t count = 0, length;
     for (char *p = line; *p; p++) if (*p == '\t') count++;
     if (count > UINT16_MAX) return 1;
@@ -41,12 +47,12 @@ static int dispatch(char *line, replay_execute execute) {
         error = (*field != 'S' && *field != 'B') || decode(params[i].data, &params[i].length);
     }
     if (error) fputs("invalid SQL frame or parameter\n", stderr);
-    else error = execute(line, params, count);
+    else error = execute(mode, line, params, count);
     free(params);
     return error;
 }
 
-int replay_stream(replay_execute execute) {
+int replay_stream(replay_execute execute, int (*set_auto)(int)) {
     size_t capacity = 4096, length = 0;
     char *line = malloc(capacity);
     int ch, result = 1;
@@ -55,7 +61,7 @@ int replay_stream(replay_execute execute) {
     while ((ch = fgetc(stdin)) != EOF) {
         if (ch == '\n') {
             line[length] = 0;
-            if (dispatch(line, execute)) goto done;
+            if (dispatch(line, execute, set_auto)) goto done;
             if (puts("OK") == EOF || fflush(stdout)) goto done;
             length = 0;
             continue;

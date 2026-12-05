@@ -31,6 +31,24 @@ INSERT INTO t(id) VALUES (?)
 
 控制器先检查整批各组的参数数量，再在同一连接逐组执行并等待确认。不同关联键的参数分别积累。下一条带占位符的执行记录使用新积累的参数组；没有新参数时沿用上次最后一组。完成输出分别报告执行记录数和实际执行次数。组内数据库错误会停止后续回放，并报告失败组号和已确认执行次数。提交行为取决于目标连接的事务设置，自动提交下较早成功的组可能已提交。
 
-`SEQNO` 从 0 开始，SQL 中的编号占位符从 `:1` 开始，可重复引用。文本、二进制和 NULL 分别通过驱动绑定。数值和日期时间使用绑定的文本和目标 SQL 类型转换，十进制数保留原始精度。十六进制二进制数据使用 `0x` 前缀。参数行与执行行的事务 ID 必须一致。即使自动提交导致事务切换，执行行也必须有本事务自己的绑定。缺少事务 ID、参数缺失、序号不完整、类型不支持或二进制内容被日志省略时，回放停止并报告输入行与已确认记录数。
+`SEQNO` 从 0 开始，SQL 中的编号占位符从 `:1` 开始，可重复引用。文本、二进制和 NULL 分别通过驱动绑定。数值和日期时间使用绑定的文本和目标 SQL 类型转换，十进制数保留原始精度。十六进制二进制数据使用 `0x` 前缀。手动事务按事务号关联参数。完成记录的事务号为 0 时，可以消费同一文件、EP、会话和语句下唯一内部事务的待用参数。缺少事务 ID、参数缺失、序号不完整、类型不支持或普通二进制参数缺失时，回放停止并报告输入行与已确认记录数。
 
 默认一张输入表对应一个原始日志的绑定范围。合并多个日志时，在导入时为每行保留原始日志标识，并将 `file_column` 指向该列。sqllog2db 默认字段不包含原始文件名，已合并且没有文件边界的数据应按原始日志重新导出。外部 Go、C#、ODBC、DPI 执行器应与支持参数的控制端使用同版构建。
+
+### 从原始跟踪日志选择输入
+
+若 Parquet 同时包含 ORA、完成标签、PARAMS 和引擎诊断，导入时按原文件行号保序。以下视图适用于含这些标签的日志，选择成功完成的 SQL 和客户端事务结束消息。同一次执行的 ORA 文本、内部 TRX 消息和错误记录不参与此视图。同一语句可先产生无执行指标的准备记录，再产生带 exec_id 的执行结果。此视图适用于完成记录带 exec_id 的源格式。使用前请核对业务日志的标签和执行指标。
+
+```sql
+CREATE VIEW replay_events AS
+SELECT file_row_number AS seq, ep, sess_id, trx_id, statement, tag,
+       CASE trim(sql) WHEN 'MSG: COMMIT' THEN 'COMMIT'
+                      WHEN 'MSG: ROLLBACK' THEN 'ROLLBACK'
+                      ELSE sql END AS sql
+FROM read_parquet('sqllog.parquet', file_row_number = true)
+WHERE (tag IN ('SEL', 'INS', 'UPD', 'DEL', 'DDL') AND exec_id IS NOT NULL)
+   OR (tag IS NULL AND (starts_with(trim(sql), 'PARAMS(')
+                        OR trim(sql) IN ('MSG: COMMIT', 'MSG: ROLLBACK')));
+```
+
+将 `source.table` 设置为 `replay_events`，设置 `order_by = ["seq"]` 和 `replay.session_mode = "source"` 后先运行 `--check`。默认的 `omitted_lob = "empty"` 将省略的二进制大字段绑定为零字节、字符大字段绑定为空字符串；明确记录的 NULL、十六进制字节及文本保留原值。要清点省略位置，将 `source.omitted_lob` 设为 `"error"`，运行 `--check --report check.jsonl`。报告记录 PARAMS 的源排序键、从 0 开始的 SEQNO 和类型，以及下游执行组引用的输入行号。报错参数组会阻止依赖它的执行通过预检。

@@ -4,7 +4,7 @@
 
 <!-- ANCHOR: guide -->
 
-`playback` 是 `dameng-cli` 插件。Rust 控制端只读打开已导入日志的 DuckDB，按顺序把 SQL 交给配置选中的执行器。每次启动建立一个目标会话，同一条 SQL 出现几次就执行几次。执行器收到数据库响应后才确认该条记录，控制端随后发送下一条。
+`playback` 是 `dameng-cli` 插件。Rust 控制端只读打开已导入日志的 DuckDB，按顺序把 SQL 交给配置选中的执行器。默认每次启动建立一个目标会话，同一条 SQL 出现几次就执行几次。执行器收到数据库响应后才确认该条记录，控制端随后发送下一条。
 
 ## 从 JDBC 开始
 
@@ -42,7 +42,19 @@ dm playback --config replay.toml
 
 回放 sqllog2db 原始 Parquet 时，保留 `sql`、`tag`、`ep`、`sess_id`、`trx_id`、`statement` 和无标签的 `PARAMS(SEQNO, TYPE, DATA)` 记录。控制端按源顺序更新同一 EP、会话、事务和语句的绑定，执行器通过驱动绑定 `?` 或 `:1`、`:2` 等占位符。同一关联键下连续多条 PARAMS 对应一条批量执行记录时，按顺序执行每组参数，保留重复组，并分别统计执行记录数和实际执行次数。多个原始日志分别导出并导入同一张表时，在导入阶段保留原始日志标识列，并设置 `source.file_column`，避免不同文件重用会话和语句编号时串用参数。单文件默认无需配置。
 
-控制端按记录串行发送到一个目标会话。事务遵循当前连接的驱动设置和 SQL 中的显式事务指令。
+### 预检、会话与回放报告
+
+`dm playback --config replay.toml --check` 离线读取 DuckDB，检查排序键唯一性、参数关联和批次大小，报告源会话数、执行记录数以及展开后的执行次数。遇到首个错误会输出输入位置，退出码为 1。预检无需驱动文件或目标凭据，SQL 方言和目标表结构由实际执行验证。与 `--report check.jsonl` 合用时，预检扫描到输入末尾，记录各处输入错误及受影响的执行组；存在错误时退出码仍为 1。
+
+达梦日志省略大字段内容时，BLOB、IMAGE 绑定为 0 字节，CLOB、NCLOB、TEXT 绑定为空字符串。预检统计发生替代的参数个数。日志明确记录的 NULL 仍绑定为 SQL NULL。需要找出省略位置时，设置 `source.omitted_lob = "error"` 并运行完整离线检查。
+
+默认 `replay.session_mode = "single"`。设置为 `"source"` 后，每个（源文件、EP、sess_id）使用独立目标连接，所有 SQL 仍按日志顺序一次执行一组。此模式要求每行都有会话编号，所有打开的连接保留至本次回放结束。若一条 SQL 等待另一源会话稍后才会释放的锁，串行回放会等待，可用单条超时限定等待时间。七个执行器逐条识别执行记录的 `trx_id`（也接受 `trxid` 列）。数值 0 表示每组参数执行后自动提交，非零表示手动事务。COMMIT、ROLLBACK 作用于已有事务，因此即使 ROLLBACK 行的事务号为 0，也会先回滚。缺失或非数字标识不指定提交模式。JDBC 的 `replay.auto_commit` 只设置连接初值，日志中的事务号优先。多会话日志请使用 `source` 模式，避免把不同源会话的提交、回滚应用到同一连接。
+
+达梦可能以内部非零事务号记录 PARAMS，然后以 0 记录同一语句的执行完成。控制器优先使用同键待用参数，否则在相同文件、EP、会话、语句下查找唯一一组有待用参数的事务；出现多个候选时停止并报告歧义。预检分别统计自动提交、手动事务及事务号未指定的执行记录，JSONL 提供原始事务号及 `source_auto_commit`。
+
+`dm playback --config replay.toml --report run.jsonl` 在当前目录新建 JSON Lines 报告。每组执行记录含源文件标识、EP、会话、输入行、排序键、批次组号和耗时。最后一条 `acknowledged` 给出最后收到驱动确认的位置；事务最终是否提交取决于随后的提交或回滚。`unknown` 表示目标端结果待核实。进程被强制终止时，只有 `dispatching` 的组也按结果未知处理。仅有 `completed` 终态表示整次成功。报告路径必须尚未存在。
+
+配置 `replay.connect_timeout_ms` 可限定执行器启动及关闭时间，`replay.statement_timeout_ms` 限定发送一组并等待确认的时间。两者均为正整数毫秒，省略时沿用无限等待。超时后停止回放，无自动重试。
 
 ## 选择执行器
 
@@ -108,11 +120,20 @@ Rust 控制端使用 clap 解析命令行，Tokio 管理 DuckDB 和执行器子�
 
 新增接口时，在 `executors/<interface>/` 实现驱动加载和执行循环。在 `config::Interface` 中注册配置值后，`--list-interfaces` 会自动列出它。在 `launch.rs` 的枚举匹配中配置启动方式；特殊连接参数集中放入 `environment.rs`。
 
-执行器连接成功后向 stdout 写一行 `READY <驱动信息>`。每行请求的首字段是十六进制编码的 UTF-8 SQL，后续字段以制表符分隔，按驱动的位置顺序绑定。`S` 加 UTF-8 十六进制表示字符串，`B` 加十六进制表示字节，`N` 表示 SQL NULL。无参数时只有首字段。执行成功后写一行 `OK` 并刷新输出。错误诊断写入 stderr 并以非零状态退出；正常读到 EOF 后释放连接。接入后，在 `tests/executor.rs` 验证配置分派，在 `tests/coverage/` 加入执行器的回放与覆盖率检查。
+执行器连接成功后向 stdout 写一行 `READY <驱动信息>`。新版执行器接受可选模式前缀 `A:`（自动提交）、`M:`（手动事务）、`C:`（提交）、`R:`（回滚）。使用事务标识时，请将外部执行器与控制器一起更新。前缀后的首字段是十六进制编码的 UTF-8 SQL，后续字段以制表符分隔，按驱动的位置顺序绑定。`S` 加 UTF-8 十六进制表示字符串，`B` 加十六进制表示字节，`N` 表示 SQL NULL。无参数时只有首字段。执行成功后写一行 `OK` 并刷新输出。错误诊断写入 stderr 并以非零状态退出；正常读到 EOF 后释放连接。接入后，在 `tests/executor.rs` 验证配置分派，在 `tests/coverage/` 加入执行器的回放与覆盖率检查。
 
 ## 开发验证
 
 `cargo test --locked` 通过 DuckDB CLI、Python sqlite3 和临时数据库验证回放顺序、重复记录与故障处理。执行 `cargo fmt --check` 和 `cargo clippy --all-targets --locked -- -D warnings` 检查 Rust 代码。上线前用对应业务驱动和目标达梦版本回放一组代表性 SQL。
+
+真实 DM8 的 JDBC 双版本验收使用独立测试库及具备建表权限的测试账号。设置 `DM_REPLAY_CONNECTION`、`DM_REPLAY_USER` 和 `DM_REPLAY_PASSWORD`，确保 JDK 17+ 和 DuckDB CLI 在 PATH 中，然后运行：
+
+```sh
+cargo build --locked
+python3 tests/dm8/jdbc.py target/debug/playback /path/to/driver-v1.jar /path/to/driver-v2.jar
+```
+
+该测试为每个版本新建随机命名的表，验证缺驱动失败、事务隔离、重复批次、NULL 和二进制绑定，并通过另一条连接读取实际版本与最终数据，然后删除测试表。
 
 ### 95% 覆盖率门槛
 

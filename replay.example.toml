@@ -1,4 +1,5 @@
 [source]
+# omitted_lob = "empty"  # use "error" to audit missing large-object contents
 database = "./workload.duckdb"
 table = "sqllog"
 sql_column = "sql"
@@ -13,3 +14,9 @@ driver_path = "./drivers/DmJdbcDriver.jar"
 
 [target]
 connection_env = "DM_REPLAY_CONNECTION"
+
+[replay]
+session_mode = "single"  # "source" opens one connection per source session
+# auto_commit = false    # JDBC initial setting; numeric source trx_id takes precedence
+# connect_timeout_ms = 30000
+# statement_timeout_ms = 60000

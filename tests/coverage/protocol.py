@@ -12,6 +12,8 @@ STATEMENTS = [
     "insert into result select count(*) from t",
     "create table bound_values(v varchar(40) check(v='O''Brien'), n int check(n is null), b varbinary(10))",
     ("insert into bound_values values(?,?,?)", ["S4f27427269656e", "N", "B00ff"]),
+    "create table empty_values(b varbinary(10) not null check(length(b)=0), v varchar(10) not null check(length(v)=0), n int check(n is null))",
+    ("insert into empty_values values(?,?,?)", ["B", "S", "N"]),
 ]
 
 
@@ -50,7 +52,23 @@ def run(command, statements=STATEMENTS, env=None, error=None, raw=None):
         ), lines
 
 
+def transactions(command, env=None):
+    actions = [
+        ("A", "create table mode_values(n int)"),
+        ("M", "insert into mode_values values(1)"),
+        ("R", "rollback"),
+        ("A", "insert into mode_values values(2)"),
+        ("M", "insert into mode_values values(3)"),
+        ("C", "commit"),
+        ("A", "create table mode_check(n int check(n=5))"),
+        ("A", "insert into mode_check select sum(n) from mode_values"),
+    ]
+    payload = "".join(mode + ":" + sql.encode().hex() + "\n" for mode,sql in actions)
+    run(command, actions, env, raw=payload)
+
+
 if __name__ == "__main__":
     run(sys.argv[1:])
+    transactions(sys.argv[1:])
     invalid = "select ?".encode().hex() + "\tZ\n"
     run(sys.argv[1:], raw=invalid, error="invalid parameter frame")
