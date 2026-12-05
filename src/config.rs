@@ -32,9 +32,19 @@ pub struct Replay {
     pub auto_commit: Option<bool>,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OmittedLob {
+    #[default]
+    Empty,
+    Error,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
+    #[serde(default)]
+    pub omitted_lob: OmittedLob,
     pub database: PathBuf,
     pub table: String,
     pub file_column: Option<String>,

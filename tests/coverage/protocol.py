@@ -12,6 +12,8 @@ STATEMENTS = [
     "insert into result select count(*) from t",
     "create table bound_values(v varchar(40) check(v='O''Brien'), n int check(n is null), b varbinary(10))",
     ("insert into bound_values values(?,?,?)", ["S4f27427269656e", "N", "B00ff"]),
+    "create table empty_values(b varbinary(10) not null check(length(b)=0), v varchar(10) not null check(length(v)=0), n int check(n is null))",
+    ("insert into empty_values values(?,?,?)", ["B", "S", "N"]),
 ]
 
 

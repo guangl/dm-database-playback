@@ -24,13 +24,50 @@ fn rows(config: &Config, check: bool) -> Result<DuckDbRows> {
     )
 }
 
-pub async fn check(config: &Config) -> Result<()> {
+pub async fn check(config: &Config, report: Option<&Path>) -> Result<()> {
     let mut rows = rows(config, true)?;
     let mut sessions = HashSet::new();
     let (mut automatic, mut manual, mut unspecified) = (0_u64, 0_u64, 0_u64);
     let (mut records, mut executions, mut unidentified) = (0, 0, 0);
-    while let Some((location, record)) = rows.next(records).await.with_context(|| format!("check stopped after {records} records, {executions} executions, {} identified source sessions", sessions.len()))? {
-        match location.auto_commit() {Some(true)=>automatic+=1,Some(false)=>manual+=1,None=>unspecified+=1};
+    let mut journal = Journal(
+        report
+            .map(File::create_new)
+            .transpose()
+            .context("create new check report")?,
+    );
+    let mut errors = 0_u64;
+    loop {
+        let mut report_error = |location: &crate::source::Location, error: anyhow::Error| {
+            if report.is_none() {
+                return Err(error);
+            }
+            errors += 1;
+            let slots = error
+                .downcast_ref::<crate::bindings::OmittedValues>()
+                .map(|e| &e.0);
+            let groups = error
+                .downcast_ref::<crate::bindings::UnavailableGroups>()
+                .map(|e| &e.0);
+            journal.event(|| {
+                json!({
+                    "status": "input_error",
+                    "location": location,
+                    "reason": error.root_cause().to_string(),
+                    "omitted_lobs": slots,
+                    "unavailable_groups": groups,
+                })
+            })
+        };
+        let next = rows.next_reporting(records, &mut report_error).await.with_context(|| format!(
+            "check stopped after {records} records, {executions} executions, {} identified source sessions", sessions.len()))?;
+        let Some((location, record)) = next else {
+            break;
+        };
+        match location.auto_commit() {
+            Some(true) => automatic += 1,
+            Some(false) => manual += 1,
+            None => unspecified += 1,
+        }
         if location
             .session
             .sess_id
@@ -44,10 +81,16 @@ pub async fn check(config: &Config) -> Result<()> {
         records += 1;
         executions += record.frames().len();
     }
+    journal.event(||json!({"status":"check_finished","valid_records":records,"valid_executions":executions,"input_errors":errors,"empty_lob_values":rows.empty_lob_values()}))?;
+    anyhow::ensure!(
+        errors == 0,
+        "input check found {errors} errors; {records} valid records, {executions} valid executions (see report)"
+    );
     println!(
-        "checked: {records} records, {executions} executions, {} identified source sessions, {unidentified} records without session id; session mode: {:?}; transaction records: {automatic} auto-commit, {manual} manual, {unspecified} unspecified",
+        "checked: {records} records, {executions} executions, {} identified source sessions, {unidentified} records without session id; session mode: {:?}; transaction records: {automatic} auto-commit, {manual} manual, {unspecified} unspecified; {} omitted LOB values bound empty",
         sessions.len(),
-        config.replay.session_mode
+        config.replay.session_mode,
+        rows.empty_lob_values()
     );
     Ok(())
 }

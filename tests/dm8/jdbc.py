@@ -21,11 +21,15 @@ def run_driver(binary, driver, work):
         (1,11,'A','insert into {table}(k) values(1)'),
         (2,12,'B','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,2),(1,VARCHAR,NULL),(2,BLOB,0x00FF)}}'),
         (3,12,'B','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,2),(1,VARCHAR,NULL),(2,BLOB,0x00FF)}}'),
-        (4,12,'B','insert into {table} values(?,?,?)'),
+        (4,12,'B','insert into {table}(k,v,b) values(?,?,?)'),
         (5,0,'A','rollback'),(6,12,'B','commit'),
         (7,19,'A','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,4)}}'),
         (8,0,'A','insert into {table}(k) values(?)'),
-        (9,20,'A','insert into {table}(k) values(9)'),(10,20,'A','rollback')) t(seq,trx_id,sess_id,sql)
+        (9,20,'A','insert into {table}(k) values(9)'),(10,20,'A','rollback'),
+        (11,0,'A','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,5),(1,BLOB, ),(2,CLOB, )}}'),
+        (12,0,'A','insert into {table}(k,lb,lc) values(?,?,?)'),
+        (13,0,'A','PARAMS(SEQNO, TYPE, DATA)={{(0,INT,6),(1,BLOB,NULL),(2,CLOB,NULL)}}'),
+        (14,0,'A','insert into {table}(k,lb,lc) values(?,?,?)')) t(seq,trx_id,sess_id,sql)
     """], check=True)
     config = work / "replay.toml"
 
@@ -57,10 +61,10 @@ statement_timeout_ms=15000
     verify("create")
     try:
         out = subprocess.run(cmd, text=True, capture_output=True, check=True)
-        assert out.stdout.strip() == "completed: 8 records (9 executions)", out.stdout
+        assert out.stdout.strip() == "completed: 10 records (11 executions)", out.stdout
         version = verify("verify")
         assert version and version in out.stderr and str(driver) in out.stderr, out.stderr
-        print(f"{driver.name}: {version}; 8 records, 9 executions, 4 persisted rows", flush=True)
+        print(f"{driver.name}: {version}; 10 records, 11 executions, 6 persisted rows including empty and NULL LOBs", flush=True)
         return version
     finally:
         verify("drop")

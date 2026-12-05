@@ -466,3 +466,52 @@ fn auto_commit_uses_pending_internal_bindings_and_survives_later_rollback() {
         .collect();
     assert_eq!(modes, [true, true, true, false, true, true]);
 }
+
+#[test]
+fn omitted_lobs_preserve_type_and_audit_every_dependent_batch_group() {
+    let dir = fixture(
+        r#"create table events as select 's' sess_id, 'p' statement, 0 trx_id, * from (values
+    (1,'create table t(b blob, c text, n text, v text)'),
+    (2,$$PARAMS(SEQNO, TYPE, DATA)={(0,BLOB, ),(1,CLOB, ),(2,TEXT,NULL),(3,TEXT,'inner IN (''a'') and 'b'')}$$),
+    (3,$$PARAMS(SEQNO, TYPE, DATA)={(0,IMAGE, ),(1,NCLOB, ),(2,CLOB,NULL),(3,TEXT,'ok')}$$),
+    (4,'insert into t values(?,?,?,?)'),
+    (5,'create table verified as select typeof(b) b, length(b) n, c, n is null z, v from t')
+    ) r(seq,sql)"#,
+    );
+    let path = dir.path();
+    let checked = invoke(path, &["--check", "--report", "check.jsonl"]);
+    assert!(
+        checked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&checked.stderr)
+    );
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("4 omitted LOB values"));
+    assert!(replay(path).status.success());
+    let verify = Command::new(if cfg!(windows) {"python"} else {"python3"}).args(["-c",
+        "import sqlite3,sys; rows=sqlite3.connect(sys.argv[1]).execute('select * from verified order by rowid').fetchall(); assert rows==[('blob',0,'',1,\"inner IN (''a'') and 'b'\"),('blob',0,'',1,'ok')],rows"]).arg(path.join("out.db")).status().unwrap();
+    assert!(verify.success());
+    let config = path.join("run.toml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("[source]", "[source]\nomitted_lob='error'"),
+    )
+    .unwrap();
+    let checked = invoke(path, &["--check", "--report", "strict.jsonl"]);
+    assert!(!checked.status.success());
+    let events: Vec<serde_json::Value> = fs::read_to_string(path.join("strict.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(
+        events[0]["omitted_lobs"],
+        serde_json::json!([[0, "BLOB"], [1, "CLOB"]])
+    );
+    assert_eq!(
+        events[2]["unavailable_groups"],
+        serde_json::json!([[1, 2], [2, 3]])
+    );
+    assert_eq!(events.last().unwrap()["input_errors"], 3);
+}

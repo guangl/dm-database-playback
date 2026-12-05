@@ -23,10 +23,10 @@ struct Cli {
     config: Option<PathBuf>,
 
     /// Validate the ordered input without opening a target connection.
-    #[arg(long, requires = "config", conflicts_with = "report")]
+    #[arg(long, requires = "config")]
     check: bool,
 
-    /// Create a JSON Lines replay journal at this path.
+    /// Create a JSON Lines replay journal or a complete offline check report.
     #[arg(long, requires = "config", value_name = "FILE")]
     report: Option<PathBuf>,
 
@@ -84,7 +84,7 @@ pub async fn run() -> Result<()> {
     } else if let Some(file) = cli.config {
         let config = Config::load(&file, cli.check)?;
         if cli.check {
-            return replay::check(&config).await;
+            return replay::check(&config, cli.report.as_deref()).await;
         }
         let (count, executions) = replay::run(config, cli.report.as_deref()).await?;
         if executions == count {

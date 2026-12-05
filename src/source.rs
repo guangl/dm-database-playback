@@ -77,6 +77,8 @@ pub struct SourceSession {
 pub struct Location {
     pub input_row: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub statement: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub trx_id: Option<String>,
     pub sort_key: serde_json::Value,
     #[serde(flatten)]
@@ -128,7 +130,7 @@ impl DuckDbRows {
         Ok(Self {
             child,
             lines,
-            bindings: Bindings::default(),
+            bindings: Bindings::new(source.omitted_lob),
             record: 0,
             by_session,
             progress_label: if check { "checked" } else { "acknowledged" },
@@ -136,7 +138,20 @@ impl DuckDbRows {
         })
     }
 
+    pub fn empty_lob_values(&self) -> usize {
+        self.bindings.empty_lob_values
+    }
+
     pub async fn next(&mut self, acknowledged: u64) -> Result<Option<(Location, Execution)>> {
+        self.next_reporting(acknowledged, |_, error| Err(error))
+            .await
+    }
+
+    pub async fn next_reporting(
+        &mut self,
+        acknowledged: u64,
+        mut issue: impl FnMut(&Location, anyhow::Error) -> Result<()>,
+    ) -> Result<Option<(Location, Execution)>> {
         loop {
             let Some(row) = self.lines.next_line().await? else {
                 let status = self.child.wait().await?;
@@ -151,6 +166,7 @@ impl DuckDbRows {
             let input: Input = serde_json::from_str(&row).context("invalid DuckDB record")?;
             let location = Location {
                 input_row: self.record,
+                statement: input.record.statement().map(str::to_owned),
                 trx_id: input.record.trx_id().map(str::to_owned),
                 sort_key: input.key,
                 session: input.record.session(),
@@ -166,17 +182,20 @@ impl DuckDbRows {
                             .is_some_and(|s| !s.trim().is_empty()),
                     "source session_mode requires sess_id"
                 );
-                self.bindings.execution(input.record, self.interface)
+                self.bindings
+                    .execution(input.record, self.interface, self.record)
             };
-            if let Some(execution) = validate().with_context(|| {
+            match validate().with_context(|| {
                 format!(
                     "input row {}, {acknowledged} {}; location {}",
                     self.record,
                     self.progress_label,
                     serde_json::json!(location)
                 )
-            })? {
-                return Ok(Some((location, execution)));
+            }) {
+                Ok(Some(execution)) => return Ok(Some((location, execution))),
+                Ok(None) => {}
+                Err(error) => issue(&location, error)?,
             }
         }
     }
