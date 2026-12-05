@@ -22,6 +22,23 @@ def connect(**args):
     return sqlite3.connect(factory=Connection, **args)
 PYDRIVER
     "${protocol[@]}" python3 -m coverage run --append executors/python/worker.py
+    # A DB-API wrapper can expose only PEP 249 autocommit, or no switch.
+    cat > "$out/business_driver.py" <<'PYDRIVER'
+import os
+import sqlite3
+class Wrapper:
+    def __init__(self, **args): self.db = sqlite3.connect(**args)
+    def cursor(self): return self.db.cursor()
+    def close(self): self.db.close()
+class Adapter(Wrapper):
+    @property
+    def autocommit(self): return self.db.isolation_level is None
+    @autocommit.setter
+    def autocommit(self, on): self.db.isolation_level = None if on else ""
+connect = Wrapper if os.getenv("NO_MODE_PROPERTY") else Adapter
+PYDRIVER
+    "${protocol[@]}" python3 -m coverage run --append executors/python/worker.py
+    NO_MODE_PROPERTY=1 PYTHONPATH=tests/coverage python3 -c 'from protocol import run; import sys; run(sys.argv[1:], raw="A:73656c6563742031\n", error="no auto-commit property")' python3 -m coverage run --append executors/python/worker.py
     python3 -m coverage report --include='*/python/*.py' --fail-under=95 --precision=4
     ;;
 nodejs)
