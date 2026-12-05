@@ -8,9 +8,28 @@ use std::{
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub replay: Replay,
     pub source: Source,
     pub executor: Executor,
     pub target: Target,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    #[default]
+    Single,
+    Source,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Replay {
+    pub session_mode: SessionMode,
+    pub connect_timeout_ms: Option<std::num::NonZeroU64>,
+    pub statement_timeout_ms: Option<std::num::NonZeroU64>,
+    pub auto_commit: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -56,7 +75,7 @@ pub struct Executor {
 }
 
 impl Config {
-    pub fn load(file: &Path) -> Result<Self> {
+    pub fn load(file: &Path, check: bool) -> Result<Self> {
         let file = file.canonicalize().context("locate replay configuration")?;
         let mut config: Self =
             toml::from_str(&fs::read_to_string(&file)?).context("parse configuration")?;
@@ -72,6 +91,9 @@ impl Config {
         .into_iter()
         .flatten()
         {
+            if check {
+                continue;
+            }
             *path = base
                 .join(&*path)
                 .canonicalize()
@@ -83,6 +105,10 @@ impl Config {
             *path = base.join(&*path);
         }
         ensure!(!config.source.table.is_empty(), "source.table is empty");
+        ensure!(
+            config.replay.auto_commit.is_none() || config.executor.interface == Interface::Jdbc,
+            "replay.auto_commit requires JDBC; configure other drivers through target settings"
+        );
         Ok(config)
     }
 }

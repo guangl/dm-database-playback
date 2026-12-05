@@ -12,6 +12,8 @@ class PlaybackJdbc {
         if (System.getenv("PLAYBACK_PASSWORD") != null) properties.setProperty("password", System.getenv("PLAYBACK_PASSWORD"));
         try (Connection db = DriverManager.getConnection(System.getenv("PLAYBACK_CONNECTION"), properties);
              BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.US_ASCII))) {
+            String autoCommit = System.getenv("PLAYBACK_AUTO_COMMIT");
+            if (autoCommit != null) db.setAutoCommit(Boolean.parseBoolean(autoCommit));
             DatabaseMetaData meta = db.getMetaData();
             System.out.println("READY " + meta.getDriverName() + " " + meta.getDriverVersion() + " " + System.getenv("PLAYBACK_DRIVER"));
             String line;

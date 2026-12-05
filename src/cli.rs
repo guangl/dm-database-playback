@@ -22,6 +22,14 @@ struct Cli {
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 
+    /// Validate the ordered input without opening a target connection.
+    #[arg(long, requires = "config", conflicts_with = "report")]
+    check: bool,
+
+    /// Create a JSON Lines replay journal at this path.
+    #[arg(long, requires = "config", value_name = "FILE")]
+    report: Option<PathBuf>,
+
     /// Print the available executor interfaces.
     #[arg(long)]
     list_interfaces: bool,
@@ -74,7 +82,11 @@ pub async fn run() -> Result<()> {
             .context("create new configuration")?;
         file.write_all(include_bytes!("../replay.example.toml"))?;
     } else if let Some(file) = cli.config {
-        let (count, executions) = replay::run(Config::load(&file)?).await?;
+        let config = Config::load(&file, cli.check)?;
+        if cli.check {
+            return replay::check(&config).await;
+        }
+        let (count, executions) = replay::run(config, cli.report.as_deref()).await?;
         if executions == count {
             println!("completed: {count} records");
         } else {

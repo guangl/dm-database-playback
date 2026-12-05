@@ -21,6 +21,16 @@ struct BindingKey {
     statement: Option<String>,
 }
 
+impl Record {
+    pub fn session(&self) -> crate::source::SourceSession {
+        crate::source::SourceSession {
+            scope: self.key.scope.clone(),
+            ep: self.key.ep.clone(),
+            sess_id: self.key.sess_id.clone(),
+        }
+    }
+}
+
 impl BindingKey {
     fn validate(&self) -> Result<()> {
         for (name, value) in [

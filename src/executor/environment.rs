@@ -57,6 +57,14 @@ pub fn apply(cmd: &mut Command, config: &Config) -> Result<()> {
     let target = &config.target;
     optional_env(
         cmd,
+        "PLAYBACK_AUTO_COMMIT",
+        config
+            .replay
+            .auto_commit
+            .map(|v| OsStr::new(if v { "true" } else { "false" })),
+    );
+    optional_env(
+        cmd,
         "PLAYBACK_DRIVER",
         executor.driver_path.as_deref().map(Path::as_os_str),
     );

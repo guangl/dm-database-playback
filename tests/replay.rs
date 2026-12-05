@@ -294,3 +294,153 @@ fn batch_errors_report_the_group_and_stop_at_the_last_acknowledgement() {
         assert_eq!(observed_values(dir.path()), expected);
     }
 }
+
+fn set_options(dir: &std::path::Path, options: &str) {
+    let config = dir.join("run.toml");
+    fs::write(
+        &config,
+        format!(
+            "{}\n[replay]\n{options}",
+            fs::read_to_string(&config).unwrap()
+        ),
+    )
+    .unwrap();
+}
+
+fn invoke(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_playback"))
+        .current_dir(dir)
+        .args(["--config", "run.toml"])
+        .args(args)
+        .env(
+            "PLAYBACK_TEST_TARGET",
+            serde_json::json!({"database":dir.join("out.db"),"isolation_level":null}).to_string(),
+        )
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn offline_check_validates_batches_order_and_session_mode() {
+    let dir = fixture(
+        "create table events as select 's' sess_id,'stmt' statement,'tx' trx_id,* from (values (1,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,2)}'),(2,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,3)}'),(3,'select ?')) e(seq,sql)",
+    );
+    let path = dir.path();
+    let file = path.join("run.toml");
+    fs::write(
+        &file,
+        fs::read_to_string(&file)
+            .unwrap()
+            .replace("[executor]", "[executor]\ndriver_path='absent'"),
+    )
+    .unwrap();
+    let check = || invoke(path, &["--check"]);
+    let out = check();
+    assert!(out.status.success(), "{:?}", out.stderr);
+    assert!(
+        String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("1 records, 2 executions, 1 identified")
+    );
+    assert!(!path.join("out.db").exists());
+    let sql = |stmt| {
+        assert!(
+            Command::new("duckdb")
+                .arg(path.join("input.duckdb"))
+                .args(["-c", stmt])
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    sql("insert into events values ('s','other','tx',4,'select ?')");
+    assert!(String::from_utf8_lossy(&check().stderr).contains("missing PARAMS"));
+    sql("update events set seq=1 where seq=4");
+    assert!(String::from_utf8_lossy(&check().stderr).contains("duplicate order key"));
+    sql("delete from events; insert into events values(NULL,NULL,NULL,1,'select 1')");
+    assert!(String::from_utf8_lossy(&check().stdout).contains("1 records without session id"));
+    set_options(path, "session_mode='source'");
+    assert!(String::from_utf8_lossy(&check().stderr).contains("requires sess_id"));
+}
+
+#[test]
+fn source_sessions_preserve_transactions_and_journal_location() {
+    // SQLite permits only one writer. B starts its transaction while A is open.
+    let dir = fixture(
+        "create table events as select 'file' src,0 ep,* from (values (1,'A','create table observed(v)'),(2,'A','begin'),(3,'A','insert into observed values(1)'),(4,'B','begin'),(5,'A','rollback'),(6,'B','insert into observed values(2)'),(7,'B','commit')) t(seq,sess_id,sql)",
+    );
+    let p = dir.path();
+    let config = p.join("run.toml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("[source]", "[source]\nfile_column='src'"),
+    )
+    .unwrap();
+    set_options(
+        p,
+        "session_mode='source'\nconnect_timeout_ms=15000\nstatement_timeout_ms=15000",
+    );
+    let out = invoke(p, &["--report", "journal"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(observed_values(p), "[2]");
+    let log = fs::read_to_string(p.join("journal")).unwrap();
+    let events: Vec<serde_json::Value> = log
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(events.len(), 16);
+    assert_eq!(
+        events[14]["location"],
+        serde_json::json!({"input_row":7,"sort_key":[7],"sess_id":"B","scope":"file","ep":"0"})
+    );
+    assert_eq!(events[14]["status"], "acknowledged");
+    assert_eq!(events[15]["status"], "completed");
+    assert!(!invoke(p, &["--report", "journal"]).status.success());
+    assert_eq!(fs::read_to_string(p.join("journal")).unwrap(), log);
+}
+
+#[test]
+#[cfg(unix)]
+fn deadlines_leave_incomplete_journal() {
+    use std::os::unix::fs::PermissionsExt;
+    for (script, setting, message) in [
+        (
+            "exec sleep 10",
+            "connect_timeout_ms=100",
+            "startup timed out",
+        ),
+        (
+            "echo 'READY test'; exec sleep 10",
+            "statement_timeout_ms=100",
+            "statement timed out",
+        ),
+    ] {
+        let dir = fixture("create table events as select 1 seq, 'select 1' sql");
+        let p = dir.path();
+        let file = p.join("run.toml");
+        fs::write(
+            &file,
+            fs::read_to_string(&file)
+                .unwrap()
+                .replace("module = \"sqlite3\"", "runtime='./stall'"),
+        )
+        .unwrap();
+        fs::write(p.join("stall"), format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(p.join("stall"), fs::Permissions::from_mode(0o755)).unwrap();
+        set_options(p, setting);
+        let out = invoke(p, &["--report", "journal"]);
+        assert!(!out.status.success());
+        let log = fs::read_to_string(p.join("journal")).unwrap();
+        assert!(log.contains(message) && log.contains("incomplete"), "{log}");
+        assert_eq!(
+            log.contains("\"unknown\""),
+            setting.starts_with("statement")
+        );
+    }
+}

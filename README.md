@@ -4,7 +4,7 @@
 
 <!-- ANCHOR: guide -->
 
-`playback` 是 `dameng-cli` 插件。Rust 控制端只读打开已导入日志的 DuckDB，按顺序把 SQL 交给配置选中的执行器。每次启动建立一个目标会话，同一条 SQL 出现几次就执行几次。执行器收到数据库响应后才确认该条记录，控制端随后发送下一条。
+`playback` 是 `dameng-cli` 插件。Rust 控制端只读打开已导入日志的 DuckDB，按顺序把 SQL 交给配置选中的执行器。默认每次启动建立一个目标会话，同一条 SQL 出现几次就执行几次。执行器收到数据库响应后才确认该条记录，控制端随后发送下一条。
 
 ## 从 JDBC 开始
 
@@ -42,7 +42,15 @@ dm playback --config replay.toml
 
 回放 sqllog2db 原始 Parquet 时，保留 `sql`、`tag`、`ep`、`sess_id`、`trx_id`、`statement` 和无标签的 `PARAMS(SEQNO, TYPE, DATA)` 记录。控制端按源顺序更新同一 EP、会话、事务和语句的绑定，执行器通过驱动绑定 `?` 或 `:1`、`:2` 等占位符。同一关联键下连续多条 PARAMS 对应一条批量执行记录时，按顺序执行每组参数，保留重复组，并分别统计执行记录数和实际执行次数。多个原始日志分别导出并导入同一张表时，在导入阶段保留原始日志标识列，并设置 `source.file_column`，避免不同文件重用会话和语句编号时串用参数。单文件默认无需配置。
 
-控制端按记录串行发送到一个目标会话。事务遵循当前连接的驱动设置和 SQL 中的显式事务指令。
+### 预检、会话与回放报告
+
+`dm playback --config replay.toml --check` 离线读取 DuckDB，检查排序键唯一性、参数关联和批次大小，报告源会话数、执行记录数以及展开后的执行次数。遇到首个错误会输出输入位置，退出码为 1。预检无需驱动文件或目标凭据，SQL 方言和目标表结构由实际执行验证。
+
+默认 `replay.session_mode = "single"`。设置为 `"source"` 后，每个（源文件、EP、sess_id）使用独立目标连接，所有 SQL 仍按日志顺序一次执行一组。此模式要求每行都有会话编号，所有打开的连接保留至本次回放结束。若一条 SQL 等待另一源会话稍后才会释放的锁，串行回放会等待，可用单条超时限定等待时间。JDBC 可用 `replay.auto_commit = false` 配合日志中的 COMMIT 和 ROLLBACK，省略时沿用驱动设置。其他接口通过各自驱动的连接选项和事务 SQL 控制提交。
+
+`dm playback --config replay.toml --report run.jsonl` 在当前目录新建 JSON Lines 报告。每组执行记录含源文件标识、EP、会话、输入行、排序键、批次组号和耗时。最后一条 `acknowledged` 给出最后收到驱动确认的位置；事务最终是否提交取决于随后的提交或回滚。`unknown` 表示目标端结果待核实。进程被强制终止时，只有 `dispatching` 的组也按结果未知处理。仅有 `completed` 终态表示整次成功。报告路径必须尚未存在。
+
+配置 `replay.connect_timeout_ms` 可限定执行器启动及关闭时间，`replay.statement_timeout_ms` 限定发送一组并等待确认的时间。两者均为正整数毫秒，省略时沿用无限等待。超时后停止回放，无自动重试。
 
 ## 选择执行器
 
@@ -113,6 +121,15 @@ Rust 控制端使用 clap 解析命令行，Tokio 管理 DuckDB 和执行器子�
 ## 开发验证
 
 `cargo test --locked` 通过 DuckDB CLI、Python sqlite3 和临时数据库验证回放顺序、重复记录与故障处理。执行 `cargo fmt --check` 和 `cargo clippy --all-targets --locked -- -D warnings` 检查 Rust 代码。上线前用对应业务驱动和目标达梦版本回放一组代表性 SQL。
+
+真实 DM8 的 JDBC 双版本验收使用独立测试库及具备建表权限的测试账号。设置 `DM_REPLAY_CONNECTION`、`DM_REPLAY_USER` 和 `DM_REPLAY_PASSWORD`，确保 JDK 17+ 和 DuckDB CLI 在 PATH 中，然后运行：
+
+```sh
+cargo build --locked
+python3 tests/dm8/jdbc.py target/debug/playback /path/to/driver-v1.jar /path/to/driver-v2.jar
+```
+
+该测试为每个版本新建随机命名的表，验证缺驱动失败、事务隔离、重复批次、NULL 和二进制绑定，并通过另一条连接读取实际版本与最终数据，然后删除测试表。
 
 ### 95% 覆盖率门槛
 

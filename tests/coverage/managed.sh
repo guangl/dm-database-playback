@@ -31,7 +31,7 @@ jdbc)
     mkdir "$out/classes"
     javac -g -d "$out/classes" executors/jdbc/*.java
     export PLAYBACK_PROVIDER_TYPE=org.h2.Driver PLAYBACK_CONNECTION=jdbc:h2:mem:test PLAYBACK_DRIVER="$out/h2.jar"
-    export PLAYBACK_USER=sa PLAYBACK_PASSWORD=''
+    export PLAYBACK_AUTO_COMMIT=true PLAYBACK_USER=sa PLAYBACK_PASSWORD=''
     jdbc=(java "-javaagent:$out/agent.jar=destfile=$out/jdbc.exec" -cp "$out/classes:$out/h2.jar" PlaybackJdbc)
     "${protocol[@]}" "${jdbc[@]}"
     PYTHONPATH=tests/coverage python3 -c 'from protocol import run; import sys; run(sys.argv[1:], ["select * from missing_table"], error="SQLState=42")' "${jdbc[@]}"

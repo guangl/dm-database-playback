@@ -13,7 +13,7 @@ pub struct Session {
 }
 
 impl Session {
-    pub async fn start(mut command: Command) -> Result<Self> {
+    pub async fn start(command: &mut Command) -> Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

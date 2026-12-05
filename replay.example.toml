@@ -13,3 +13,9 @@ driver_path = "./drivers/DmJdbcDriver.jar"
 
 [target]
 connection_env = "DM_REPLAY_CONNECTION"
+
+[replay]
+session_mode = "single"  # "source" opens one connection per source session
+# auto_commit = false    # JDBC only; omit to keep the driver's setting
+# connect_timeout_ms = 30000
+# statement_timeout_ms = 60000
