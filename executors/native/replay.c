@@ -23,7 +23,9 @@ static int decode(char *field, size_t *length) {
 }
 
 static int dispatch(char *line, replay_execute execute, int (*set_auto)(int)) {
+    int mode = 0;
     if (line[0] && line[1] == ':') {
+        mode = line[0];
         if ((line[0] == 'A' || line[0] == 'M') && set_auto(line[0] == 'A')) return 1;
         line += 2;
     }
@@ -45,7 +47,7 @@ static int dispatch(char *line, replay_execute execute, int (*set_auto)(int)) {
         error = (*field != 'S' && *field != 'B') || decode(params[i].data, &params[i].length);
     }
     if (error) fputs("invalid SQL frame or parameter\n", stderr);
-    else error = execute(line, params, count);
+    else error = execute(mode, line, params, count);
     free(params);
     return error;
 }

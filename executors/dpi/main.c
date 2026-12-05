@@ -55,7 +55,8 @@ static int set_auto(int on) {
         DSQL_HANDLE_DBC, connection, "dpi_set_con_attr");
 }
 
-static int execute(const char *sql, const replay_param *params, size_t count) {
+static int execute(int mode, const char *sql, const replay_param *params, size_t count) {
+    (void)mode;
     dhstmt stmt;
     if (failed(fn_alloc_stmt(connection, &stmt), DSQL_HANDLE_DBC, connection, "dpi_alloc_stmt")) return 1;
     slength *lengths = count ? calloc(count, sizeof(*lengths)) : NULL;

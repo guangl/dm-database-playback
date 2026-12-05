@@ -58,6 +58,8 @@ with tempfile.TemporaryDirectory() as tmp:
                 error="SQLDriverConnect",
             )
         transactions([worker], env)
+        run([worker], ["", ""], env, raw="M:" + "select 1".encode().hex() + "\nM:"
+            + "select 2".encode().hex() + "\n")
         run([worker], STATEMENTS + ["select '" + "x" * 5000 + "'"], env)
         run([worker], ["invalid SQL"], env, error="returned")
         run([worker], env=env, raw="XX\n", error="invalid SQL frame")
