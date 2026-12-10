@@ -14,7 +14,7 @@ fn quote_identifier(name: &str) -> String {
 }
 
 impl Source {
-    fn query(&self, check: bool) -> Result<String> {
+    fn query(&self) -> Result<String> {
         let sql = quote_identifier(self.sql_column.as_deref().unwrap_or("sql"));
         let order = match &self.order_by {
             Some(cols) => {
@@ -35,22 +35,12 @@ impl Source {
         let scope = self
             .file_column
             .as_deref()
-            .map(|name| {
-                format!(
-                    "coalesce(src.{}::VARCHAR, error('NULL source.file_column'))",
-                    quote_identifier(name)
-                )
-            })
+            .map(|name| format!("src.{}::VARCHAR", quote_identifier(name)))
             .unwrap_or("NULL".into());
         // DuckDB resolves a missing unqualified name in the outer query. This
         // keeps SQL-only tables readable and projects only the fields we use.
-        let multiplicity = if check {
-            "count(*) over (partition by sort_key)"
-        } else {
-            "1"
-        };
         Ok(format!(
-            "SELECT json_object('record', payload, 'key', key_values, 'multiplicity', {multiplicity}) FROM (SELECT NULL::VARCHAR AS sess_id, NULL::VARCHAR AS statement, NULL::VARCHAR AS trx_id, NULL::VARCHAR AS trxid, NULL::VARCHAR AS ep, NULL::VARCHAR AS tag) defaults,
+            "SELECT json_object('record', payload, 'key', key_values, 'multiplicity', count(*) over (partition by sort_key)) FROM (SELECT NULL::VARCHAR AS sess_id, NULL::VARCHAR AS statement, NULL::VARCHAR AS trx_id, NULL::VARCHAR AS trxid, NULL::VARCHAR AS ep, NULL::VARCHAR AS tag) defaults,
              LATERAL (SELECT row({order}) AS sort_key, json_array({order}) AS key_values,
                 json_object('sql', src.{sql}, 'tag', tag, 'sess_id', sess_id::VARCHAR, 'trx_id', coalesce(trx_id::VARCHAR,trxid::VARCHAR), 'ep', ep::VARCHAR,
                             'statement', statement::VARCHAR, 'scope', {scope}) AS payload FROM {table} AS src) records
@@ -101,6 +91,7 @@ pub struct DuckDbRows {
     bindings: Bindings,
     record: u64,
     by_session: bool,
+    require_scope: bool,
     progress_label: &'static str,
     interface: Interface,
     child: Child,
@@ -114,7 +105,7 @@ impl DuckDbRows {
         check: bool,
         by_session: bool,
     ) -> Result<Self> {
-        let query = source.query(check)?;
+        let query = source.query()?;
         let mut child = Command::new("duckdb")
             .args(["-readonly", "-batch", "-list", "-noheader", "-init"])
             .arg(if cfg!(windows) { "NUL" } else { "/dev/null" })
@@ -133,6 +124,7 @@ impl DuckDbRows {
             bindings: Bindings::new(source.omitted_lob),
             record: 0,
             by_session,
+            require_scope: source.file_column.is_some(),
             progress_label: if check { "checked" } else { "acknowledged" },
             interface,
         })
@@ -172,6 +164,10 @@ impl DuckDbRows {
                 session: input.record.session(),
             };
             let validate = || -> Result<_> {
+                ensure!(
+                    !self.require_scope || location.session.scope.is_some(),
+                    "NULL source.file_column"
+                );
                 ensure!(input.multiplicity == 1, "duplicate order key");
                 ensure!(
                     !self.by_session
