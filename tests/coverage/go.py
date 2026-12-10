@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 from protocol import transactions, run
+from sqlite_transactions import check_transactions
 
 root = Path.cwd()
 
@@ -52,6 +53,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for suffix, error in [("", "empty parameter"), ("Szz", "hex"), ("Z", "invalid parameter")]:
         run([worker], env=env, raw="73656c656374203f\t" + suffix + "\n", error=error)
     transactions([worker], env)
+    check_transactions([worker], "go", env)
     # Exercise an actual transition with an open transaction and rollback on failure.
     run([worker], ["", ""], env, raw="M:" + "create table switching(n int)".encode().hex()
         + "\nA:" + "insert into switching values(1)".encode().hex() + "\n")

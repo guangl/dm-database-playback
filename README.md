@@ -68,7 +68,7 @@ dm playback --config replay.toml
 | `csharp` | `runner_path` 指向构建的 Playback.dll；`driver_path` 指向 provider DLL，`provider_type` 指定其 DbConnection 类型；`runtime` 可指定 dotnet | ADO.NET 连接串 |
 | `go` | `runner_path` 指向 Go 执行器，`driver_path` 指向与其匹配的 Go 插件 | 达梦 Go 驱动 DSN |
 | `odbc` | `runner_path` 指向 C 程序 playback-odbc。用 `driver_path` 指定驱动文件或用 `dsn` 指定已注册的数据源 | 其余 ODBC 连接属性，如 `UID=...;PWD=...`。若选择字段均省略，提供完整 ODBC 连接串 |
-| `dpi` | `runner_path` 指向 C 程序 playback-dpi，`driver_path` 指向 DPI 动态库 | 服务器地址，如 `127.0.0.1:5236`，另须配置 `target.user_env` 和 `target.password_env` |
+| `dpi` | `runner_path` 指向 C 程序 playback-dpi，`driver_path` 指向 DPI 动态库；连接使用 UTF-8 传输 SQL 和字符参数 | 服务器地址，如 `127.0.0.1:5236`，另须配置 `target.user_env` 和 `target.password_env` |
 
 ### C 执行器
 
@@ -134,6 +134,8 @@ python3 tests/dm8/jdbc.py target/debug/playback /path/to/driver-v1.jar /path/to/
 ```
 
 该测试为每个版本新建随机命名的表，验证缺驱动失败、事务隔离、重复批次、NULL 和二进制绑定，并通过另一条连接读取实际版本与最终数据，然后删除测试表。
+
+验证 DPI 中文绑定时，将 `PLAYBACK_DRIVER`、`PLAYBACK_CONNECTION`、`PLAYBACK_USER` 和 `PLAYBACK_PASSWORD` 指向测试库，运行 `python3 tests/dm8/dpi_charset.py /path/to/playback-dpi`。测试会在 PG_UTF8 和 PG_GBK 两种客户端配置下分别绑定中文、写入中文 SQL 字面量，并从独立连接校验结果后删除测试表。
 
 ### 95% 覆盖率门槛
 

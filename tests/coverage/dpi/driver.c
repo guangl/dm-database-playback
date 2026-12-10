@@ -9,7 +9,8 @@ DPIRETURN dpi_alloc_env(dhenv *env) {
 DPIRETURN dpi_alloc_con(dhenv env, dhcon *conn) {
   return sqlite3_open(":memory:", (sqlite3 **)conn);
 }
-DPIRETURN dpi_login(dhcon con, sdbyte *s, sdbyte *u, sdbyte *p) { return 0; }
+static int utf8_client;
+DPIRETURN dpi_login(dhcon con, sdbyte *s, sdbyte *u, sdbyte *p) { return utf8_client ? 0 : -1; }
 typedef struct {
   sqlite3 *db;
   sqlite3_stmt *prepared;
@@ -59,6 +60,10 @@ DPIRETURN dpi_get_con_attr(dhcon h, sdint4 a, dpointer v, sdint4 b, sdint4 *l) {
 }
 
 DPIRETURN dpi_set_con_attr(dhcon h, sdint4 a, dpointer v, sdint4 len) {
+  if (a == DSQL_ATTR_LOCAL_CODE) {
+    utf8_client = v == (dpointer)PG_UTF8;
+    return utf8_client ? 0 : -1;
+  }
   if (a != DSQL_ATTR_AUTOCOMMIT) return -1;
   if ((v != NULL) == sqlite3_get_autocommit(h)) return 0;
   return sqlite3_exec(h, v ? "COMMIT" : "BEGIN", 0, 0, 0);
