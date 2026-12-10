@@ -15,6 +15,8 @@ if driver and not source.is_relative_to(Path(driver).resolve()):
     raise ImportError(f"{name} resolved outside configured directory: {source}")
 args = json.loads(target)
 conn = module.connect(**args)
+sqlite = sys.modules.get("sqlite3")
+modern_sqlite = sqlite is not None and isinstance(conn, sqlite.Connection) and getattr(conn, "autocommit", -1) != -1
 identity = f"{name} {source} {getattr(module, '__version__', '')}"
 
 def parameter(field):
@@ -40,20 +42,29 @@ def execute(sql, params):
 try:
     print("READY", identity, flush=True)
     for line in sys.stdin:
+        mode = None
         if line[1:2] == ":":
             mode, line = line[0], line[2:]
             if mode in ("A", "M"):
                 auto = mode == "A"
                 if hasattr(conn, "autoCommit"):
                     conn.autoCommit = auto
-                elif hasattr(conn, "isolation_level"):  # sqlite3 DB-API
+                elif hasattr(conn, "isolation_level") and not modern_sqlite:
+                    # sqlite3 legacy transaction control, including Python < 3.12.
                     conn.isolation_level = None if auto else ""
                 elif hasattr(conn, "autocommit"):
                     conn.autocommit = auto
                 else:
                     raise TypeError("driver has no auto-commit property")
         sql, *fields = line.rstrip("\r\n").split("\t")
-        execute(bytes.fromhex(sql).decode("utf-8"), tuple(map(parameter, fields)))
+        if mode in ("C", "R") and modern_sqlite and conn.autocommit is False:
+            # In sqlite3 PEP 249 mode the API opens the next transaction after completion.
+            if mode == "C":
+                conn.commit()
+            else:
+                conn.rollback()
+        else:
+            execute(bytes.fromhex(sql).decode("utf-8"), tuple(map(parameter, fields)))
         print("OK", flush=True)
 finally:
     conn.close()

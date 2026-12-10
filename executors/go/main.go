@@ -14,8 +14,9 @@ import (
 
 // database/sql exposes transaction handles rather than an auto-commit switch.
 type transactionSession struct {
-	conn *sql.Conn
-	tx   *sql.Tx
+	conn   *sql.Conn
+	tx     *sql.Tx
+	manual bool
 }
 
 func (s *transactionSession) finish(commit bool) error {
@@ -28,17 +29,25 @@ func (s *transactionSession) finish(commit bool) error {
 }
 
 func (s *transactionSession) execute(ctx context.Context, mode byte, query string, args []any) error {
-	if s.tx != nil {
-		switch mode {
-		case 'C', 'R':
-			return s.finish(mode == 'C')
-		case 'A':
+	switch mode {
+	case 'M':
+		s.manual = true
+	case 'A':
+		if s.tx != nil {
 			if err := s.finish(true); err != nil {
 				return err
 			}
 		}
+		s.manual = false
+	case 'C', 'R':
+		if s.manual {
+			if s.tx == nil {
+				return nil
+			}
+			return s.finish(mode == 'C')
+		}
 	}
-	if s.tx == nil && (mode == 'M' || mode == 'A') {
+	if s.manual && s.tx == nil {
 		tx, err := s.conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -49,13 +58,8 @@ func (s *transactionSession) execute(ctx context.Context, mode byte, query strin
 		_, err := s.conn.ExecContext(ctx, query, args...)
 		return err
 	}
-	if _, err := s.tx.ExecContext(ctx, query, args...); err != nil {
-		return err
-	}
-	if mode == 'A' {
-		return s.finish(true)
-	}
-	return nil
+	_, err := s.tx.ExecContext(ctx, query, args...)
+	return err
 }
 
 func run() (err error) {

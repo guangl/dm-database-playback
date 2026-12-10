@@ -9,6 +9,9 @@ python)
     export PLAYBACK_DRIVER="$out" PLAYBACK_CONNECTION='{"database":":memory:"}'
     echo 'from sqlite3 import connect' > "$out/business_driver.py"
     "${protocol[@]}" python3 -m coverage run --append executors/python/worker.py
+    if python3 -c 'import sqlite3; import sys; sys.exit(not hasattr(sqlite3.Connection, "autocommit"))'; then
+        python3 tests/coverage/sqlite_transactions.py python python3 -m coverage run --append executors/python/worker.py
+    fi
     cat > "$out/business_driver.py" <<'PYDRIVER'
 import sqlite3
 class Connection(sqlite3.Connection):
@@ -75,6 +78,7 @@ csharp)
     export PLAYBACK_DRIVER="$out/provider/Microsoft.Data.Sqlite.dll" PLAYBACK_CONNECTION='Data Source=:memory:'
     export PLAYBACK_PROVIDER_TYPE=Microsoft.Data.Sqlite.SqliteConnection
     dotnet-coverage collect -f cobertura -o "$out/coverage.xml" -- python3 tests/coverage/protocol.py dotnet "$out/worker/Playback.dll"
+    python3 tests/coverage/sqlite_transactions.py csharp dotnet "$out/worker/Playback.dll"
     python3 tests/coverage/check.py csharp "$out/coverage.xml"
     ;;
 *) exit 2 ;;

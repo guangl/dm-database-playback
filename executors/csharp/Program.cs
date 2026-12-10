@@ -11,19 +11,22 @@ connection.ConnectionString = Environment.GetEnvironmentVariable("PLAYBACK_CONNE
 connection.Open();
 Console.WriteLine($"READY {assembly.GetName().Name} {assembly.GetName().Version} {assembly.Location}");
 DbTransaction? transaction = null;
+bool manual = false;
 try {
     while (Console.ReadLine() is string line)
     {
         char mode = line.Length > 1 && line[1] == ':' ? line[0] : '\0';
         if (mode != '\0') line = line[2..];
-        if (transaction != null && (mode == 'R' || mode == 'C' || mode == 'A')) {
-            if (mode == 'R') transaction.Rollback();
-            else transaction.Commit();
-            transaction.Dispose();
+        if (mode == 'M') manual = true;
+        if (manual && (mode == 'R' || mode == 'C' || mode == 'A')) {
+            if (mode == 'R') transaction?.Rollback();
+            else transaction?.Commit();
+            transaction?.Dispose();
             transaction = null;
             if (mode != 'A') { Console.WriteLine("OK"); continue; }
+            manual = false;
         }
-        if (mode == 'M' || mode == 'A') transaction ??= connection.BeginTransaction();
+        if (manual) transaction ??= connection.BeginTransaction();
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         var fields = line.Split('\t');
@@ -43,11 +46,6 @@ try {
             command.Parameters.Add(parameter);
         }
         command.ExecuteNonQuery();
-        if (mode == 'A') {
-            transaction!.Commit();
-            transaction.Dispose();
-            transaction = null;
-        }
         Console.WriteLine("OK");
     }
 

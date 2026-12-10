@@ -14,12 +14,11 @@ static void *library;
 #endif
 
 /* Derive every entry point's calling convention and types from the user's SDK. */
-#define REQUIRED(X) X(alloc_env) X(alloc_con) X(login) X(alloc_stmt) X(exec_direct) \
+#define REQUIRED(X) X(alloc_env) X(alloc_con) X(set_con_attr) X(login) X(alloc_stmt) X(exec_direct) \
                     X(prepare) X(bind_param) X(exec) X(free_stmt) X(logout) X(free_con) X(free_env) X(get_diag_rec)
 #define DECLARE(name) static __typeof__(&dpi_##name) fn_##name;
 REQUIRED(DECLARE)
 DECLARE(get_con_attr)
-DECLARE(set_con_attr)
 static dhcon connection;
 
 static int load_library(const char *path) {
@@ -33,7 +32,6 @@ static int load_library(const char *path) {
 #define LOAD(name) fn_##name = (__typeof__(fn_##name))resolve("dpi_" #name); \
     if (!fn_##name) { fprintf(stderr, "missing dpi_%s in %s\n", #name, path); return 1; }
     REQUIRED(LOAD)
-    fn_set_con_attr = (__typeof__(fn_set_con_attr))resolve("dpi_set_con_attr");
     fn_get_con_attr = (__typeof__(fn_get_con_attr))resolve("dpi_get_con_attr");
     return 0;
 }
@@ -49,7 +47,6 @@ static int failed(DPIRETURN rc, sdint2 type, dhandle handle, const char *operati
 }
 
 static int set_auto(int on) {
-    if (!fn_set_con_attr) { fputs("missing dpi_set_con_attr", stderr); return 1; }
     return failed(fn_set_con_attr(connection, DSQL_ATTR_AUTOCOMMIT,
         on ? (dpointer)DSQL_AUTOCOMMIT_ON : (dpointer)DSQL_AUTOCOMMIT_OFF, 0),
         DSQL_HANDLE_DBC, connection, "dpi_set_con_attr");
@@ -91,6 +88,9 @@ int main(void) {
     int result = 1;
     if (failed(fn_alloc_env(&env), DSQL_HANDLE_ENV, NULL, "dpi_alloc_env")) return 1;
     if (failed(fn_alloc_con(env, &connection), DSQL_HANDLE_ENV, env, "dpi_alloc_con")) goto free_env;
+    /* SQL and character parameters in the replay protocol are always UTF-8. */
+    if (failed(fn_set_con_attr(connection, DSQL_ATTR_LOCAL_CODE, (dpointer)PG_UTF8, 0),
+               DSQL_HANDLE_DBC, connection, "dpi_set_con_attr LOCAL_CODE")) goto free_con;
     if (failed(fn_login(connection, server, user, password), DSQL_HANDLE_DBC, connection, "dpi_login")) goto free_con;
     char version[128] = "";
 #ifdef DSQL_ATTR_CLIENT_VERSION

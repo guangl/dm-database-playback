@@ -1,0 +1,40 @@
+"""Verify persisted rows through a second connection after transaction mode changes."""
+import json
+from pathlib import Path
+import sqlite3
+import sys
+import tempfile
+
+from protocol import run
+
+
+def check_transactions(command, interface, env=None):
+    with tempfile.TemporaryDirectory() as tmp:
+        db = Path(tmp) / "observed.db"
+        target = str(db)
+        if interface == "csharp":
+            target = f"Data Source={db}"
+        elif interface == "python":
+            target = json.dumps({"database": str(db), "autocommit": True})
+        actions = [
+            ("A:", "create table t(v int)"),
+            ("M:", "insert into t values(0)"),
+            ("R:", "rollback"),
+            ("R:", "rollback"),
+            ("M:", "insert into t values(1)"),
+            ("C:", "commit"),
+            ("", "insert into t values(2)"),
+            ("R:", "rollback"),
+            ("", "insert into t values(3)"),
+            ("R:", "rollback"),
+            ("M:", "insert into t values(4)"),
+            ("A:", "vacuum"),
+        ]
+        payload = "".join(mode + sql.encode().hex() + "\n" for mode, sql in actions)
+        run(command, actions, {**(env or {}), "PLAYBACK_CONNECTION": target}, raw=payload)
+        with sqlite3.connect(db) as observer:
+            assert observer.execute("select v from t order by v").fetchall() == [(1,), (4,)]
+
+
+if __name__ == "__main__":
+    check_transactions(sys.argv[2:], sys.argv[1])
