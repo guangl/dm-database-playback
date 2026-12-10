@@ -382,7 +382,10 @@ impl Execution {
         }
         // ROLLBACK can itself be logged with trx_id=0. Preserve the old
         // transaction until the rollback completes, including ROLLBACK TO.
-        let sql = skip_trivia(&self.sql);
+        let mut sql = skip_trivia(&self.sql);
+        while let Some(rest) = sql.strip_prefix(';') {
+            sql = skip_trivia(rest);
+        }
         let (verb, rest) = sql.split_at(
             sql.find(|c: char| !c.is_ascii_alphabetic())
                 .unwrap_or(sql.len()),

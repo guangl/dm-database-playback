@@ -515,3 +515,67 @@ fn omitted_lobs_preserve_type_and_audit_every_dependent_batch_group() {
     );
     assert_eq!(events.last().unwrap()["input_errors"], 3);
 }
+
+#[test]
+fn regression_empty_statements_before_rollback() {
+    let dir = fixture(
+        "create table events as select * from (values
+        (1,0,'create table observed(v int)'), (2,0,'insert into observed values(1)'),
+        (3,9,'insert into observed values(2)'), (4,0,'; /* trace */ ; ROLLBACK'))
+        e(seq,trx_id,sql)",
+    );
+    let out = replay(dir.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(observed_values(dir.path()), "[1]");
+}
+
+#[test]
+fn regression_duplicate_sort_keys_stop_before_first_tied_write() {
+    let dir = fixture(
+        "create table events as select * from (values
+        (1,'create table observed(v int)'), (2,'insert into observed values(1)'),
+        (2,'insert into observed values(2)')) e(seq,sql)",
+    );
+    let out = replay(dir.path());
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("duplicate order key"));
+    assert_eq!(observed_values(dir.path()), "[]");
+}
+
+#[test]
+fn regression_null_file_column_is_a_row_error() {
+    let dir = fixture(
+        "create table events as select * from (values
+        (1,NULL,'select 1'), (2,'valid','select 2')) e(seq,src,sql)",
+    );
+    let config = dir.path().join("run.toml");
+    fs::write(
+        &config,
+        fs::read_to_string(&config)
+            .unwrap()
+            .replace("[source]", "[source]\nfile_column='src'"),
+    )
+    .unwrap();
+    let out = invoke(dir.path(), &["--check", "--report", "check.jsonl"]);
+    assert!(!out.status.success());
+    let report = fs::read_to_string(dir.path().join("check.jsonl")).unwrap();
+    let events: Vec<serde_json::Value> = report
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["status"], "input_error");
+    assert_eq!(events[0]["reason"], "NULL source.file_column");
+    assert_eq!(events[0]["location"]["input_row"], 1);
+    assert_eq!(events[1]["status"], "check_finished");
+    assert_eq!(events[1]["input_errors"], 1);
+    assert_eq!(events[1]["valid_executions"], 1);
+    let out = replay(dir.path());
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("NULL source.file_column"));
+    assert!(!dir.path().join("out.db").exists());
+}
