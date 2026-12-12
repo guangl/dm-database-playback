@@ -488,7 +488,6 @@ impl Bindings {
         // Some drivers execute transaction SQL verbatim and only recognize LF
         // as a comment terminator. Keep the original verb and any savepoint.
         let transaction = transaction_verb(&sql);
-        let is_transaction = transaction.is_some();
         if let Some((verb, rest)) = transaction {
             let start = sql.len() - verb.len() - rest.len();
             if sql[..start].contains(['\r', '\u{feff}']) {
@@ -523,7 +522,6 @@ impl Bindings {
             }
             return Ok(None);
         }
-        tag?;
         let mut cursor = 0;
         let mut comment_crs = Vec::new();
         let mut markers = Vec::new();
@@ -541,9 +539,9 @@ impl Bindings {
             required = required.max(index + 1);
             markers.push((range, index));
         }
-        // Preserve quoted identifiers and string contents. Only a bare CR
-        // ending a line comment can hide TO or the savepoint from an LF-only driver.
-        if is_transaction && !comment_crs.is_empty() {
+        // LF-only drivers otherwise treat the following SQL as part of the
+        // comment. The scanner skips quoted values and identifiers.
+        if !comment_crs.is_empty() {
             let mut bytes = sql.into_bytes();
             for offset in comment_crs {
                 bytes[offset] = b'\n';
@@ -594,6 +592,9 @@ impl Bindings {
             }
             groups
         };
+        // A malformed execution still consumes its pending batch during a
+        // full check, including groups logged under an internal transaction ID.
+        tag?;
         Ok(Some(Execution {
             sql,
             markers,

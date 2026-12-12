@@ -36,6 +36,12 @@ def check_transactions(command, interface, env=None, **options):
                 ("", "begin"),
                 ("", "insert into t values(5)"),
                 ("R:", "rollback"),
+                ("M:", "/* trace */ BEGIN IMMEDIATE"),
+                ("M:", "insert into t values(8)"),
+                ("R:", "rollback"),
+                ("M:", "begin exclusive"),
+                ("", "insert into t values(9)"),
+                ("C:", "commit"),
                 ("M:", "/* trace */ with x(v) as (select 6) insert into t select v from x"),
                 ("R:", "rollback"),
                 ("", "with x(v) as (select 7) insert into t select v from x"),
@@ -43,8 +49,17 @@ def check_transactions(command, interface, env=None, **options):
             ])
         payload = "".join(mode + sql.encode().hex() + "\n" for mode, sql in actions)
         run(command, actions, {**(env or {}), "PLAYBACK_CONNECTION": target}, raw=payload)
+        if interface == "python":
+            # An actual nested BEGIN must fail instead of discarding prior work.
+            nested = ["insert into t values(10)", "begin immediate"]
+            run(command, env={**(env or {}), "PLAYBACK_CONNECTION": target},
+                raw="".join("M:" + sql.encode().hex() + "\n" for sql in nested),
+                error="within a transaction")
         with sqlite3.connect(db) as observer:
-            assert observer.execute("select v from t order by v").fetchall() == [(1,), (4,)]
+            expected = [(1,), (4,)]
+            if interface == "python":
+                expected.append((9,))
+            assert observer.execute("select v from t order by v").fetchall() == expected
 
 
 if __name__ == "__main__":
