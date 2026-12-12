@@ -27,7 +27,11 @@ fn comment_len(sql: &str) -> Option<usize> {
 }
 
 /// Skip quoted SQL and comments. Return the byte range and optional zero-based ordinal.
-fn next_marker(sql: &str, cursor: &mut usize) -> Result<Option<(Range<usize>, Option<usize>)>> {
+fn next_marker(
+    sql: &str,
+    cursor: &mut usize,
+    comment_crs: &mut Vec<usize>,
+) -> Result<Option<(Range<usize>, Option<usize>)>> {
     let bytes = sql.as_bytes();
     while *cursor < bytes.len() {
         let start = *cursor;
@@ -51,6 +55,12 @@ fn next_marker(sql: &str, cursor: &mut usize) -> Result<Option<(Range<usize>, Op
             q @ (b'\'' | b'"') => *cursor += quoted_end(&sql[start..], q).unwrap_or(rest.len()),
             b'-' | b'/' if rest.starts_with(b"--") || rest.starts_with(b"/*") => {
                 *cursor += comment_len(&sql[start..]).unwrap_or(rest.len());
+                if rest.starts_with(b"--")
+                    && bytes.get(*cursor) == Some(&b'\r')
+                    && bytes.get(*cursor + 1) != Some(&b'\n')
+                {
+                    comment_crs.push(*cursor);
+                }
             }
             b'?' => {
                 *cursor += 1;
@@ -72,12 +82,12 @@ fn next_marker(sql: &str, cursor: &mut usize) -> Result<Option<(Range<usize>, Op
 
 /// Numbered slots may be repeated or out of order. The highest ordinal
 /// determines the required parameter count, not the number of occurrences.
-fn markers(sql: &str) -> Result<(Vec<Marker>, usize)> {
+fn markers(sql: &str, comment_crs: &mut Vec<usize>) -> Result<(Vec<Marker>, usize)> {
     let mut cursor = 0;
     let mut markers = Vec::new();
     let mut numbered = None;
     let mut required = 0;
-    while let Some((range, ordinal)) = next_marker(sql, &mut cursor)? {
+    while let Some((range, ordinal)) = next_marker(sql, &mut cursor, comment_crs)? {
         let colon = ordinal.is_some();
         ensure!(
             numbered
@@ -93,9 +103,9 @@ fn markers(sql: &str) -> Result<(Vec<Marker>, usize)> {
 }
 
 fn skip_trivia(mut sql: &str) -> &str {
-    sql = sql.trim_start();
+    sql = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     while let Some(len) = comment_len(sql) {
-        sql = sql[len..].trim_start();
+        sql = sql[len..].trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
     }
     sql
 }
@@ -164,10 +174,15 @@ pub(super) struct Template {
 }
 
 impl Template {
-    pub fn parse(sql: String) -> Result<Self> {
+    pub fn parse(mut sql: String) -> Result<Self> {
         // NUL is legal in bound binary data but cannot cross a C SQL API.
         ensure!(!sql.contains('\0'), "SQL contains a NUL byte");
-        let (markers, required) = markers(&sql)?;
+        let mut comment_crs = Vec::new();
+        let (markers, required) = markers(&sql, &mut comment_crs)?;
+        // Some drivers only end line comments at LF. Keep literals and marker offsets intact.
+        for pos in comment_crs {
+            sql.replace_range(pos..pos + 1, "\n");
+        }
         Ok(Self {
             control: Control::classify(&sql),
             sql,
@@ -214,10 +229,10 @@ mod tests {
     #[test]
     fn supports_alternate_quote_delimiters_and_line_endings() {
         let sql = r#"select q'[it''s a ? :1]', Q'(? :2)', q'{?}', q'<?>', q'!? !', "?", '?:2' /* ? */ -- ?"#;
-        assert!(markers(sql).unwrap().0.is_empty());
+        assert!(markers(sql, &mut Vec::new()).unwrap().0.is_empty());
         for end in ["\n", "\r", "\r\n"] {
             let query = format!("-- ignored :1{end}select ? /* :2 */");
-            let (markers, required) = markers(&query).unwrap();
+            let (markers, required) = markers(&query, &mut Vec::new()).unwrap();
             assert_eq!(required, 1);
             assert_eq!(&query[markers[0].range.clone()], "?");
             let rollback = format!("; -- trace{end}rollback work; -- done");

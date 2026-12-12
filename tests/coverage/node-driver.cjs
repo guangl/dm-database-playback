@@ -8,7 +8,7 @@ exports.getConnection = async ({database = ':memory:'}) => {
     return {
         execute(sql, params, options) {
             if (options) {
-                const finish = /^(commit|rollback)$/i.test(sql);
+                const finish = /^(commit|rollback)\s*;?$/i.test(sql.trim());
                 if (pending && (finish || options.autoCommit)) {
                     db.exec(finish ? sql : 'commit');
                     pending = false;

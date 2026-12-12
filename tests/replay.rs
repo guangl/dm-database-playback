@@ -321,3 +321,182 @@ fn regression_duplicate_sort_keys_stop_before_first_tied_write() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("duplicate order key"));
     assert_eq!(observed_values(dir.path()), "[]");
 }
+
+#[test]
+fn transaction_trivia_and_repeated_completion_preserve_rows() {
+    let dir = fixture(
+        "create table events as select * from (values
+        (1,0,'create table observed(v int)'),
+        (2,7,'insert into observed values(1)'),
+        (3,0,'-- trace' || chr(13) || 'rollback'),
+        (4,8,'insert into observed values(2)'),
+        (5,0,chr(65279) || ' /* trace */ ; ROLLBACK'),
+        (6,0,'rollback'),
+        (7,9,'insert into observed values(3)'),
+        (8,9,'savepoint partial'),
+        (9,9,'insert into observed values(4)'),
+        (10,0,'-- trace' || chr(13) || 'rollback to partial'),
+        (11,0,'-- trace' || chr(13) || chr(10) || 'commit work;'),
+        (12,0,'commit')) e(seq,trx_id,sql)",
+    );
+    let out = replay(dir.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(observed_values(dir.path()), "[3]");
+}
+
+#[test]
+fn full_check_continues_past_non_string_fields() {
+    let dir = fixture(
+        r#"create table events as select 's' sess_id, 7 trx_id, seq,
+        raw_sql::json as sql, raw_tag::json as tag from (values
+        (1,'"select 1"',NULL),(2,'123',NULL),(3,'"select 3"','false'),
+        (4,'""',NULL),(5,'"select 5"',NULL)) e(seq,raw_sql,raw_tag)"#,
+    );
+    let out = invoke(dir.path(), &["--check", "--report", "check.jsonl"]);
+    assert!(!out.status.success());
+    let events: Vec<serde_json::Value> = fs::read_to_string(dir.path().join("check.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 4, "{events:?}");
+    for (event, row) in events.iter().zip(2..=4) {
+        assert_eq!(event["status"], "input_error");
+        assert_eq!(event["location"]["input_row"], row);
+        assert_eq!(event["location"]["sort_key"][0], row);
+        assert_eq!(event["location"]["sess_id"], "s");
+        assert_eq!(event["location"]["trx_id"], "7");
+    }
+    assert_eq!(events[3]["status"], "check_finished");
+    assert_eq!(events[3]["input_errors"], 3);
+    assert_eq!(events[3]["valid_executions"], 2);
+    for out in [invoke(dir.path(), &["--check"]), replay(dir.path())] {
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("input row 2"));
+    }
+}
+
+#[test]
+fn manual_cte_writes_rollback_even_after_completion() {
+    let dir = fixture(
+        "create table events as select * from (values
+        (1,0,'create table observed(v int)'),
+        (2,7,'with x(v) as (select 42) insert into observed select v from x'),
+        (3,0,'rollback'),
+        (4,NULL,'/* trace */ with x(v) as (select 43) insert into observed select v from x'),
+        (5,0,'rollback'),
+        (6,8,'/* trace */ BEGIN IMMEDIATE'),
+        (7,8,'insert into observed values(7)'),
+        (8,0,'commit')) e(seq,trx_id,sql)",
+    );
+    let out = replay(dir.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(observed_values(dir.path()), "[7]");
+}
+
+#[test]
+fn rollback_to_preserves_quoted_savepoint_across_cr_comments() {
+    let dir = fixture(
+        r#"create table events as select * from (values
+        (1,0,'create table observed(v int)'),
+        (2,7,'insert into observed values(1)'),
+        (3,7,'savepoint "s--' || chr(13) || 'x"'),
+        (4,7,'insert into observed values(2)'),
+        (5,0,'rollback -- trace' || chr(13) || ' to -- name' || chr(13) || ' "s--' || chr(13) || 'x"'),
+        (6,0,'commit')) e(seq,trx_id,sql)"#,
+    );
+    let out = replay(dir.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(observed_values(dir.path()), "[1]");
+}
+
+#[test]
+fn malformed_params_tag_marks_dependent_groups_until_rebinding() {
+    let dir = fixture(
+        "create table events as select 's' sess_id, 1 statement, seq, trx_id, sql,
+        raw_tag::json as tag from (values
+        (1,0,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,1)}',NULL),
+        (2,0,'select ?',NULL),
+        (3,7,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,2)}','123'),
+        (4,0,'select ?',NULL),
+        (5,0,'select ?',NULL),
+        (6,0,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,3)}',NULL),
+        (7,0,'select ?',NULL)) e(seq,trx_id,sql,raw_tag)",
+    );
+    let out = invoke(dir.path(), &["--check", "--report", "check.jsonl"]);
+    assert!(!out.status.success());
+    let events: Vec<serde_json::Value> = fs::read_to_string(dir.path().join("check.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events[0]["location"]["input_row"], 3);
+    for (event, row) in events[1..3].iter().zip(4..=5) {
+        assert_eq!(event["location"]["input_row"], row);
+        assert_eq!(event["unavailable_groups"], serde_json::json!([[1, 3]]));
+    }
+    assert_eq!(events[3]["input_errors"], 3);
+    assert_eq!(events[3]["valid_executions"], 2);
+}
+
+#[test]
+fn cr_comments_do_not_hide_writes_or_change_literal_data() {
+    let dir = fixture(
+        "create table events as select 's' sess_id, 1 statement, 0 trx_id, * from (values
+        (1,'create table observed(v text)'),
+        (2,'-- trace' || chr(13) || 'insert into observed values(''a--' || chr(13) || 'b'')'),
+        (3,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,42)}'),
+        (4,'insert into observed -- trace' || chr(13) || ' values(?)')) e(seq,sql)",
+    );
+    let out = replay(dir.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(observed_values(dir.path()), r"['a--\rb', '42']");
+}
+
+#[test]
+fn malformed_execution_tag_consumes_only_its_pending_batch() {
+    let dir = fixture(
+        "create table events as select 's' sess_id, 1 statement, seq, trx_id, sql,
+        raw_tag::json as tag from (values
+        (1,7,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,1)}',NULL),
+        (2,0,'select ?','123'),
+        (3,0,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,2)}',NULL),
+        (4,0,'select ?',NULL),
+        (5,8,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,3)}',NULL),
+        (6,8,'select ?','123'),
+        (7,8,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,4)}',NULL),
+        (8,8,'select ?',NULL),
+        (9,0,'select ?',NULL)) e(seq,trx_id,sql,raw_tag)",
+    );
+    let out = invoke(dir.path(), &["--check", "--report", "check.jsonl"]);
+    assert!(!out.status.success());
+    let report = fs::read_to_string(dir.path().join("check.jsonl")).unwrap();
+    let events: Vec<serde_json::Value> = report
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 3, "{events:?}");
+    for (event, row) in events.iter().zip([2, 6]) {
+        assert_eq!(event["location"]["input_row"], row);
+        assert_eq!(event["reason"], "tag must be text or NULL");
+    }
+    assert_eq!(events[2]["valid_records"], 3);
+    assert_eq!(events[2]["valid_executions"], 3);
+}

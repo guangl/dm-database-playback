@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sys
 
-BEGIN = re.compile(r"(?:\s|;|--[^\r\n]*(?:[\r\n]|$)|/\*.*?\*/)*BEGIN\b", re.I | re.S)
+BEGIN = re.compile(r"(?:\s|\ufeff|;|--[^\r\n]*(?:[\r\n]|$)|/\*.*?\*/)*BEGIN\b", re.I | re.S)
 
 
 def load_driver():
@@ -62,6 +62,8 @@ class Session:
         self.is_sqlite = sqlite is not None and isinstance(conn, sqlite.Connection)
         self.legacy_sqlite = self.is_sqlite and getattr(conn, "autocommit", -1) == -1
 
+        self.fresh = self.is_sqlite and getattr(conn, "autocommit", None) is False
+
     def set_auto_commit(self, auto):
         conn = self.conn
         if hasattr(conn, "autoCommit"):
@@ -69,6 +71,8 @@ class Session:
         elif self.legacy_sqlite:
             conn.isolation_level = None if auto else ""
         elif hasattr(conn, "autocommit"):
+            if self.is_sqlite and not auto and not conn.in_transaction:
+                self.fresh = True
             conn.autocommit = auto
         elif hasattr(conn, "isolation_level"):
             conn.isolation_level = None if auto else ""
@@ -89,12 +93,18 @@ class Session:
                 conn.commit()
             else:
                 conn.rollback()
+            self.fresh = getattr(conn, "autocommit", None) is False
             return
 
         # Legacy sqlite3 only starts implicit transactions for simple DML.
-        if self.legacy_sqlite and self.manual and not conn.in_transaction and not BEGIN.match(sql):
+        if self.fresh and conn.in_transaction and BEGIN.match(sql):
+            # PEP 249 opens an empty transaction automatically. Yield only that
+            # transaction to an explicit BEGIN, never roll back an active one.
+            execute(conn, "ROLLBACK")
+        elif self.legacy_sqlite and self.manual and not conn.in_transaction and not BEGIN.match(sql):
             execute(conn, "BEGIN")
         execute(conn, sql, params)
+        self.fresh = False
 
 
 def main():
