@@ -579,3 +579,61 @@ fn regression_null_file_column_is_a_row_error() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("NULL source.file_column"));
     assert!(!dir.path().join("out.db").exists());
 }
+
+#[test]
+fn transaction_trivia_and_repeated_completion_preserve_rows() {
+    let dir = fixture(
+        "create table events as select * from (values
+        (1,0,'create table observed(v int)'),
+        (2,7,'insert into observed values(1)'),
+        (3,0,'-- trace' || chr(13) || 'rollback'),
+        (4,8,'insert into observed values(2)'),
+        (5,0,chr(65279) || ' /* trace */ ; ROLLBACK'),
+        (6,0,'rollback'),
+        (7,9,'insert into observed values(3)'),
+        (8,9,'savepoint partial'),
+        (9,9,'insert into observed values(4)'),
+        (10,0,'-- trace' || chr(13) || 'rollback to partial'),
+        (11,0,'-- trace' || chr(13) || chr(10) || 'commit work;'),
+        (12,0,'commit')) e(seq,trx_id,sql)",
+    );
+    let out = replay(dir.path());
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(observed_values(dir.path()), "[3]");
+}
+
+#[test]
+fn full_check_continues_past_non_string_fields() {
+    let dir = fixture(
+        r#"create table events as select 's' sess_id, 7 trx_id, seq,
+        raw_sql::json as sql, raw_tag::json as tag from (values
+        (1,'"select 1"',NULL),(2,'123',NULL),(3,'"select 3"','false'),
+        (4,'""',NULL),(5,'"select 5"',NULL)) e(seq,raw_sql,raw_tag)"#,
+    );
+    let out = invoke(dir.path(), &["--check", "--report", "check.jsonl"]);
+    assert!(!out.status.success());
+    let events: Vec<serde_json::Value> = fs::read_to_string(dir.path().join("check.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(events.len(), 4, "{events:?}");
+    for (event, row) in events.iter().zip(2..=4) {
+        assert_eq!(event["status"], "input_error");
+        assert_eq!(event["location"]["input_row"], row);
+        assert_eq!(event["location"]["sort_key"][0], row);
+        assert_eq!(event["location"]["sess_id"], "s");
+        assert_eq!(event["location"]["trx_id"], "7");
+    }
+    assert_eq!(events[3]["status"], "check_finished");
+    assert_eq!(events[3]["input_errors"], 3);
+    assert_eq!(events[3]["valid_executions"], 2);
+    for out in [invoke(dir.path(), &["--check"]), replay(dir.path())] {
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("input row 2"));
+    }
+}

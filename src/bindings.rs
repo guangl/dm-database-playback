@@ -361,9 +361,11 @@ pub struct Execution {
 
 fn skip_trivia(mut sql: &str) -> &str {
     loop {
-        sql = sql.trim_start();
+        sql = sql.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
         if let Some(comment) = sql.strip_prefix("--") {
-            sql = comment.split_once('\n').map_or("", |(_, rest)| rest);
+            sql = comment
+                .split_once(['\r', '\n'])
+                .map_or("", |(_, rest)| rest);
         } else if let Some((_, rest)) = sql
             .strip_prefix("/*")
             .and_then(|comment| comment.split_once("*/"))
@@ -375,6 +377,19 @@ fn skip_trivia(mut sql: &str) -> &str {
     }
 }
 
+fn transaction_verb(input: &str) -> Option<(&str, &str)> {
+    let mut sql = skip_trivia(input);
+    while let Some(rest) = sql.strip_prefix(';') {
+        sql = skip_trivia(rest);
+    }
+    let (verb, rest) = sql.split_at(
+        sql.find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(sql.len()),
+    );
+    (verb.eq_ignore_ascii_case("commit") || verb.eq_ignore_ascii_case("rollback"))
+        .then_some((verb, rest))
+}
+
 impl Execution {
     pub fn mode_prefix(&self, auto_commit: Option<bool>, inferred: bool) -> &'static str {
         if auto_commit.is_none() && !inferred {
@@ -382,15 +397,7 @@ impl Execution {
         }
         // ROLLBACK can itself be logged with trx_id=0. Preserve the old
         // transaction until the rollback completes, including ROLLBACK TO.
-        let mut sql = skip_trivia(&self.sql);
-        while let Some(rest) = sql.strip_prefix(';') {
-            sql = skip_trivia(rest);
-        }
-        let (verb, rest) = sql.split_at(
-            sql.find(|c: char| !c.is_ascii_alphabetic())
-                .unwrap_or(sql.len()),
-        );
-        if verb.eq_ignore_ascii_case("commit") || verb.eq_ignore_ascii_case("rollback") {
+        if let Some((verb, rest)) = transaction_verb(&self.sql) {
             let mut tail = skip_trivia(rest);
             if tail
                 .get(..4)
@@ -470,10 +477,18 @@ impl Bindings {
         interface: Interface,
         input_row: u64,
     ) -> Result<Option<Execution>> {
-        let sql = row
+        let mut sql = row
             .sql
             .filter(|s| !s.is_empty())
             .context("invalid or null SQL")?;
+        // Some drivers execute transaction SQL verbatim and only recognize LF
+        // as a comment terminator. Keep the original verb and any savepoint.
+        if let Some((verb, rest)) = transaction_verb(&sql) {
+            let start = sql.len() - verb.len() - rest.len();
+            if sql[..start].contains(['\r', '\u{feff}']) {
+                sql.drain(..start);
+            }
+        }
         let mut key = row.key;
         if row.tag.as_deref().unwrap_or("").is_empty() && sql.trim_start().starts_with("PARAMS(") {
             key.validate()?;

@@ -16,7 +16,8 @@ if driver and not source.is_relative_to(Path(driver).resolve()):
 args = json.loads(target)
 conn = module.connect(**args)
 sqlite = sys.modules.get("sqlite3")
-modern_sqlite = sqlite is not None and isinstance(conn, sqlite.Connection) and getattr(conn, "autocommit", -1) != -1
+is_sqlite = sqlite is not None and isinstance(conn, sqlite.Connection)
+modern_sqlite = is_sqlite and getattr(conn, "autocommit", -1) != -1
 identity = f"{name} {source} {getattr(module, '__version__', '')}"
 
 def parameter(field):
@@ -57,9 +58,13 @@ try:
                 else:
                     raise TypeError("driver has no auto-commit property")
         sql, *fields = line.rstrip("\r\n").split("\t")
-        if mode in ("C", "R") and modern_sqlite and conn.autocommit is False:
-            # In sqlite3 PEP 249 mode the API opens the next transaction after completion.
-            if mode == "C":
+        if mode in ("C", "R") and is_sqlite:
+            # Legacy and PEP 249 APIs tolerate repeated completion. With
+            # autocommit=True the API ignores even an explicit SQL BEGIN.
+            if modern_sqlite and conn.autocommit is True:
+                if conn.in_transaction:
+                    execute("COMMIT" if mode == "C" else "ROLLBACK", ())
+            elif mode == "C":
                 conn.commit()
             else:
                 conn.rollback()

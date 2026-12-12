@@ -76,6 +76,27 @@ pub struct Location {
 }
 
 impl Location {
+    // Only reparse failed rows. A mistyped SQL or tag should not hide the
+    // source coordinates, and a malformed line still has an input row number.
+    fn from_invalid_row(input_row: u64, row: &str) -> Self {
+        let mut value = serde_json::from_str::<serde_json::Value>(row).unwrap_or_default();
+        let field = |name: &str| value["record"][name].as_str().map(str::to_owned);
+        Self {
+            input_row,
+            statement: field("statement"),
+            trx_id: field("trx_id"),
+            session: SourceSession {
+                scope: field("scope"),
+                ep: field("ep"),
+                sess_id: field("sess_id"),
+            },
+            sort_key: value
+                .get_mut("key")
+                .map(serde_json::Value::take)
+                .unwrap_or_default(),
+        }
+    }
+
     pub fn auto_commit(&self) -> Option<bool> {
         self.trx_id
             .as_deref()?
@@ -155,7 +176,20 @@ impl DuckDbRows {
                 return Ok(None);
             };
             self.record += 1;
-            let input: Input = serde_json::from_str(&row).context("invalid DuckDB record")?;
+            let input: Input = match serde_json::from_str(&row) {
+                Ok(input) => input,
+                Err(error) => {
+                    let location = Location::from_invalid_row(self.record, &row);
+                    let context = format!(
+                        "invalid DuckDB record at input row {}, {acknowledged} {}; location {}",
+                        self.record,
+                        self.progress_label,
+                        serde_json::json!(location)
+                    );
+                    issue(&location, anyhow::Error::new(error).context(context))?;
+                    continue;
+                }
+            };
             let location = Location {
                 input_row: self.record,
                 statement: input.record.statement().map(str::to_owned),

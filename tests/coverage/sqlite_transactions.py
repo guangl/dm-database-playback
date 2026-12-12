@@ -8,14 +8,14 @@ import tempfile
 from protocol import run
 
 
-def check_transactions(command, interface, env=None):
+def check_transactions(command, interface, env=None, **options):
     with tempfile.TemporaryDirectory() as tmp:
         db = Path(tmp) / "observed.db"
         target = str(db)
         if interface == "csharp":
             target = f"Data Source={db}"
         elif interface == "python":
-            target = json.dumps({"database": str(db), "autocommit": True})
+            target = json.dumps({"database": str(db), **options})
         actions = [
             ("A:", "create table t(v int)"),
             ("M:", "insert into t values(0)"),
@@ -30,6 +30,13 @@ def check_transactions(command, interface, env=None):
             ("M:", "insert into t values(4)"),
             ("A:", "vacuum"),
         ]
+        if interface == "python":
+            actions.extend([
+                ("R:", "rollback"),
+                ("", "begin"),
+                ("", "insert into t values(5)"),
+                ("R:", "rollback"),
+            ])
         payload = "".join(mode + sql.encode().hex() + "\n" for mode, sql in actions)
         run(command, actions, {**(env or {}), "PLAYBACK_CONNECTION": target}, raw=payload)
         with sqlite3.connect(db) as observer:
@@ -38,3 +45,6 @@ def check_transactions(command, interface, env=None):
 
 if __name__ == "__main__":
     check_transactions(sys.argv[2:], sys.argv[1])
+    if sys.argv[1] == "python" and hasattr(sqlite3.Connection, "autocommit"):
+        check_transactions(sys.argv[2:], "python", autocommit=True)
+        check_transactions(sys.argv[2:], "python", autocommit=False)
