@@ -2,6 +2,14 @@ name: Release binaries
 on:
   pull_request:
   push:
+    # Seed caches that future pull requests can restore from main.
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - .cargo/**
+      - rust-toolchain*
+      - .github/workflows/release.yml
     tags: ['v*']
 permissions:
   contents: read
@@ -34,11 +42,18 @@ jobs:
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 8.0.x
-      - name: Build and check the release binary
+      - name: Prepare stable Rust
         shell: bash
         run: |
           rustup update stable --no-self-update
           rustup default stable
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Build and check the release binary
+        shell: bash
+        run: |
           cargo build --release --locked
           python scripts/check-platform.py "$TARGET"
       - name: Build executor bundle
