@@ -1,17 +1,18 @@
 import {createRequire} from 'node:module';
 import {createInterface} from 'node:readline';
 import {realpathSync, statSync} from 'node:fs';
-import {join, relative, isAbsolute} from 'node:path';
+import {join, relative, isAbsolute, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 const root = realpathSync(process.env.PLAYBACK_DRIVER);
 const requireDriver = createRequire(join(root, 'package.json'));
 const name = process.env.PLAYBACK_MODULE || 'dmdb';
-const entry = statSync(root).isFile() ? root : realpathSync(requireDriver.resolve(name));
+const file = statSync(root).isFile();
+const entry = file ? root : realpathSync(requireDriver.resolve(name));
 const rel = relative(root, entry);
-if (rel.startsWith('..') || isAbsolute(rel)) throw new Error('driver resolved outside configured directory');
-const loaded = await import(pathToFileURL(entry).href);
-const driver = loaded.default ?? loaded;
+if (rel.split(sep)[0] === '..' || isAbsolute(rel)) throw new Error('driver resolved outside configured directory');
+const loaded = file ? await import(pathToFileURL(entry).href) : requireDriver(name);
+const driver = typeof loaded.getConnection === 'function' ? loaded : loaded.default;
 const connection = await driver.getConnection(JSON.parse(process.env.PLAYBACK_CONNECTION));
 try {
     console.log('READY', name, entry, driver.versionString ?? '');

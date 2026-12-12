@@ -1,0 +1,208 @@
+//! Locate positional SQL markers and recognize transaction control statements.
+use anyhow::{Context, Result, ensure};
+use std::ops::Range;
+
+pub(super) fn quoted_end(s: &str, quote: u8) -> Option<usize> {
+    let mut pos = 1;
+    while let Some(n) = s.as_bytes()[pos..].iter().position(|&c| c == quote) {
+        pos += n + 1;
+        if s.as_bytes().get(pos) != Some(&quote) {
+            return Some(pos);
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Skip quoted SQL and comments. Return the byte range and optional zero-based ordinal.
+fn next_marker(sql: &str, cursor: &mut usize) -> Result<Option<(Range<usize>, Option<usize>)>> {
+    let bytes = sql.as_bytes();
+    while *cursor < bytes.len() {
+        let start = *cursor;
+        let rest = &bytes[start..];
+        match rest[0] {
+            b'q' | b'Q' if rest.get(1) == Some(&b'\'') && rest.len() >= 4 => {
+                let quoted = &sql[start + 2..];
+                let delimiter = quoted.chars().next().unwrap();
+                let end = match delimiter {
+                    '[' => ']',
+                    '(' => ')',
+                    '{' => '}',
+                    '<' => '>',
+                    other => other,
+                };
+                let body = &quoted[delimiter.len_utf8()..];
+                *cursor = body
+                    .split_once(&format!("{end}'"))
+                    .map_or(bytes.len(), |(_, tail)| bytes.len() - tail.len());
+            }
+            q @ (b'\'' | b'"') => *cursor += quoted_end(&sql[start..], q).unwrap_or(rest.len()),
+            b'-' if rest.starts_with(b"--") => {
+                *cursor += rest
+                    .iter()
+                    .position(|&c| c == b'\n' || c == b'\r')
+                    .unwrap_or(rest.len())
+            }
+            b'/' if rest.starts_with(b"/*") => {
+                *cursor += sql[start + 2..].find("*/").map_or(rest.len(), |n| n + 4)
+            }
+            b'?' => {
+                *cursor += 1;
+                return Ok(Some((start..*cursor, None)));
+            }
+            b':' if rest.get(1).is_some_and(u8::is_ascii_digit) => {
+                *cursor += 1 + rest[1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                let ordinal = sql[start + 1..*cursor]
+                    .parse::<usize>()?
+                    .checked_sub(1)
+                    .context("invalid :0 placeholder")?;
+                return Ok(Some((start..*cursor, Some(ordinal))));
+            }
+            _ => *cursor += 1,
+        }
+    }
+    Ok(None)
+}
+
+fn skip_trivia(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(comment) = sql.strip_prefix("--") {
+            sql = comment
+                .split_once(['\n', '\r'])
+                .map_or("", |(_, rest)| rest);
+        } else if let Some((_, rest)) = sql
+            .strip_prefix("/*")
+            .and_then(|comment| comment.split_once("*/"))
+        {
+            sql = rest;
+        } else {
+            return sql;
+        }
+    }
+}
+
+fn skip_separators(mut sql: &str) -> &str {
+    sql = skip_trivia(sql);
+    while let Some(rest) = sql.strip_prefix(';') {
+        sql = skip_trivia(rest);
+    }
+    sql
+}
+
+fn keyword(sql: &str) -> (&str, &str) {
+    let end = sql
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
+        .unwrap_or(sql.len());
+    sql.split_at(end)
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Control {
+    Statement,
+    Commit,
+    Rollback,
+    Savepoint,
+    Preserve,
+}
+
+impl Control {
+    fn classify(sql: &str) -> Self {
+        let (verb, rest) = keyword(skip_separators(sql));
+        if verb.eq_ignore_ascii_case("savepoint") {
+            return Self::Savepoint;
+        }
+        if verb.eq_ignore_ascii_case("release") {
+            return Self::Preserve;
+        }
+        let control = if verb.eq_ignore_ascii_case("commit") {
+            Self::Commit
+        } else if verb.eq_ignore_ascii_case("rollback") {
+            Self::Rollback
+        } else {
+            return Self::Statement;
+        };
+        let tail = skip_trivia(rest);
+        let (word, rest) = keyword(tail);
+        let tail = if word.eq_ignore_ascii_case("work") {
+            rest
+        } else {
+            tail
+        };
+        if skip_separators(tail).is_empty() {
+            control
+        } else {
+            // ROLLBACK TO and other extended forms must reach the driver intact.
+            Self::Preserve
+        }
+    }
+}
+
+pub(super) struct Template {
+    pub sql: String,
+    pub markers: Vec<(Range<usize>, usize)>,
+    pub required: usize,
+    pub control: Control,
+}
+
+impl Template {
+    pub fn parse(sql: String) -> Result<Self> {
+        let mut cursor = 0;
+        let mut markers = Vec::new();
+        let mut numbered = None;
+        let mut required = 0;
+        while let Some((range, ordinal)) = next_marker(&sql, &mut cursor)? {
+            let colon = ordinal.is_some();
+            ensure!(
+                numbered
+                    .replace(colon)
+                    .is_none_or(|previous| previous == colon),
+                "mixed placeholder styles"
+            );
+            let index = ordinal.unwrap_or(markers.len());
+            required = required.max(index + 1);
+            markers.push((range, index));
+        }
+        Ok(Self {
+            control: Control::classify(&sql),
+            sql,
+            markers,
+            required,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transaction_controls_require_complete_keywords() {
+        for (sql, expected) in [
+            (
+                "; -- trace\r; /* c */ RollBack WORK ; ; -- ok",
+                Control::Rollback,
+            ),
+            ("COMMIT /* end */ work;", Control::Commit),
+            ("ROLLBACK WORK TO SAVEPOINT x", Control::Preserve),
+            ("ROLLBACK; SELECT 1", Control::Preserve),
+            ("commit_foo", Control::Statement),
+            ("rollback2", Control::Statement),
+            ("SAVEPOINT foo", Control::Savepoint),
+            ("release savepoint foo", Control::Preserve),
+        ] {
+            assert_eq!(Control::classify(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn ignores_markers_in_comments_and_quoted_text() {
+        let sql = "select q'界? :2界', q'[it''s a ? :1]', \"?\", ':8' /* :3 */ -- ?\r, :1, :1";
+        let template = Template::parse(sql.into()).unwrap();
+        assert_eq!(template.required, 1);
+        assert_eq!(template.markers.len(), 2);
+        for sql in ["select :0", "select :1, ?"] {
+            assert!(Template::parse(sql.into()).is_err());
+        }
+    }
+}

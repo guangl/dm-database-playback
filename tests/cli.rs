@@ -69,7 +69,8 @@ fn installed_cli_scaffold() {
             .output()
             .unwrap()
     };
-    let metadata = run(&["--dameng-plugin-info"]);
+    let metadata = run(&["--dameng-plugin-info", "--log-file", "missing/unused.log"]);
+    assert!(metadata.status.success());
     let info: toml::Table = toml::from_str(std::str::from_utf8(&metadata.stdout).unwrap()).unwrap();
     assert_eq!(info["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
     assert!(run(&["--init", "cfg"]).status.success());
@@ -103,4 +104,21 @@ fn installed_cli_scaffold() {
             .unwrap()
             .contains("locate replay configuration")
     );
+}
+
+#[test]
+fn installed_binary_keeps_the_public_command_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir
+        .path()
+        .join(format!("plugin-abc{}", std::env::consts::EXE_SUFFIX));
+    let binary = env!("CARGO_BIN_EXE_playback");
+    fs::copy(binary, &installed).unwrap();
+    for arg in ["--help", "--invalid"] {
+        let direct = Command::new(binary).arg(arg).output().unwrap();
+        let plugin = Command::new(&installed).arg(arg).output().unwrap();
+        assert_eq!(direct.status.code(), plugin.status.code());
+        assert_eq!(direct.stdout, plugin.stdout);
+        assert_eq!(direct.stderr, plugin.stderr);
+    }
 }

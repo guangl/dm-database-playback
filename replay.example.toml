@@ -5,7 +5,7 @@ table = "sqllog"
 sql_column = "sql"
 # When combining logs, retain the original log identifier at import.
 # file_column = "source_log"
-# Use the original execution ordinal if your imported table has one.
+# Use a unique key that preserves the original PARAMS and execution order.
 # order_by = ["sequence_number"]
 
 [executor]
@@ -18,5 +18,6 @@ connection_env = "DM_REPLAY_CONNECTION"
 [replay]
 session_mode = "single"  # "source" opens one connection per source session
 # auto_commit = false    # JDBC initial setting; numeric source trx_id takes precedence
+# A zero trx_id on a rollback or savepoint does not enable auto-commit first.
 # connect_timeout_ms = 30000
 # statement_timeout_ms = 60000

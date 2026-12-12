@@ -1,4 +1,5 @@
 use crate::{
+    check,
     config::{Config, Interface},
     replay,
 };
@@ -13,6 +14,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     name = "playback",
+    bin_name = "playback",
     version,
     about = "Replay DuckDB SQL records against Dameng"
 )]
@@ -57,6 +59,11 @@ struct Cli {
 
 pub async fn run() -> Result<()> {
     let cli = Cli::parse();
+    if cli.dameng_plugin_info {
+        print!("{}", include_str!("../dm-plugin.toml"));
+        return Ok(());
+    }
+
     let mut logger = env_logger::Builder::new();
     if let Some(level) = cli.log_level {
         logger.parse_filters(&level);
@@ -84,7 +91,7 @@ pub async fn run() -> Result<()> {
     } else if let Some(file) = cli.config {
         let config = Config::load(&file, cli.check)?;
         if cli.check {
-            return replay::check(&config, cli.report.as_deref()).await;
+            return check::run(&config, cli.report.as_deref()).await;
         }
         let (count, executions) = replay::run(config, cli.report.as_deref()).await?;
         if executions == count {
@@ -98,8 +105,6 @@ pub async fn run() -> Result<()> {
             .map(|interface| interface.to_possible_value().unwrap().get_name().to_owned())
             .collect::<Vec<_>>();
         println!("{}", names.join(" "));
-    } else {
-        print!("{}", include_str!("../dm-plugin.toml"));
     }
     Ok(())
 }

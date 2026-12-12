@@ -2,6 +2,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 target = os.environ["PLAYBACK_CONNECTION"]
@@ -16,8 +17,12 @@ if driver and not source.is_relative_to(Path(driver).resolve()):
 args = json.loads(target)
 conn = module.connect(**args)
 sqlite = sys.modules.get("sqlite3")
-modern_sqlite = sqlite is not None and isinstance(conn, sqlite.Connection) and getattr(conn, "autocommit", -1) != -1
-identity = f"{name} {source} {getattr(module, '__version__', '')}"
+is_sqlite = sqlite is not None and isinstance(conn, sqlite.Connection)
+legacy_sqlite = is_sqlite and getattr(conn, "autocommit", -1) == -1
+begin = re.compile(r"(?:\s|;|--[^\r\n]*(?:[\r\n]|$)|/\*.*?\*/)*BEGIN\b", re.I | re.S)
+version = sqlite.sqlite_version if module is sqlite else getattr(module, "__version__", "")
+identity = f"{name} {source} {version}"
+
 
 def parameter(field):
     if field == "N":
@@ -29,6 +34,7 @@ def parameter(field):
         return data.decode("utf-8")
     raise ValueError("invalid parameter frame")
 
+
 def execute(sql, params):
     cursor = conn.cursor()
     try:
@@ -39,32 +45,51 @@ def execute(sql, params):
     finally:
         cursor.close()
 
+
+def set_auto_commit(auto):
+    if hasattr(conn, "autoCommit"):
+        conn.autoCommit = auto
+    elif legacy_sqlite:
+        conn.isolation_level = None if auto else ""
+    elif hasattr(conn, "autocommit"):
+        conn.autocommit = auto
+    elif hasattr(conn, "isolation_level"):
+        conn.isolation_level = None if auto else ""
+    else:
+        raise TypeError("driver has no auto-commit property")
+
+
+def dispatch(line, manual):
+    mode = None
+    if line[1:2] == ":":
+        mode, line = line[0], line[2:]
+    query, *fields = line.rstrip("\r\n").split("\t")
+    sql = bytes.fromhex(query).decode("utf-8")
+    params = tuple(map(parameter, fields))
+    if mode in ("A", "M"):
+        manual = mode == "M"
+        set_auto_commit(not manual)
+    if is_sqlite and mode in ("C", "R"):
+        # sqlite3 autocommit=True ignores commit()/rollback() on explicit BEGIN.
+        if getattr(conn, "autocommit", None) is True and conn.in_transaction:
+            execute("COMMIT" if mode == "C" else "ROLLBACK", ())
+        elif mode == "C":
+            conn.commit()
+        else:
+            conn.rollback()
+    else:
+        # Legacy sqlite3 only starts implicit transactions for simple DML.
+        if legacy_sqlite and manual and not conn.in_transaction and not begin.match(sql):
+            execute("BEGIN", ())
+        execute(sql, params)
+    return manual
+
+
 try:
     print("READY", identity, flush=True)
+    manual = False
     for line in sys.stdin:
-        mode = None
-        if line[1:2] == ":":
-            mode, line = line[0], line[2:]
-            if mode in ("A", "M"):
-                auto = mode == "A"
-                if hasattr(conn, "autoCommit"):
-                    conn.autoCommit = auto
-                elif hasattr(conn, "isolation_level") and not modern_sqlite:
-                    # sqlite3 legacy transaction control, including Python < 3.12.
-                    conn.isolation_level = None if auto else ""
-                elif hasattr(conn, "autocommit"):
-                    conn.autocommit = auto
-                else:
-                    raise TypeError("driver has no auto-commit property")
-        sql, *fields = line.rstrip("\r\n").split("\t")
-        if mode in ("C", "R") and modern_sqlite and conn.autocommit is False:
-            # In sqlite3 PEP 249 mode the API opens the next transaction after completion.
-            if mode == "C":
-                conn.commit()
-            else:
-                conn.rollback()
-        else:
-            execute(bytes.fromhex(sql).decode("utf-8"), tuple(map(parameter, fields)))
+        manual = dispatch(line, manual)
         print("OK", flush=True)
 finally:
     conn.close()
