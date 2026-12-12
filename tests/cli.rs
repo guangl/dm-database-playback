@@ -69,9 +69,13 @@ fn installed_cli_scaffold() {
             .output()
             .unwrap()
     };
-    let metadata = run(&["--dameng-plugin-info", "--log-file", "missing/unused.log"]);
+    let metadata = run(&["--dameng-plugin-info", "--log-file", "missing/dir/log"]);
     assert!(metadata.status.success());
+    assert!(metadata.stderr.is_empty());
     let info: toml::Table = toml::from_str(std::str::from_utf8(&metadata.stdout).unwrap()).unwrap();
+    assert_eq!(info["api_version"].as_integer(), Some(1));
+    assert_eq!(info["id"].as_str(), Some("@guangl/playback"));
+    assert_eq!(info["command"].as_str(), Some("playback"));
     assert_eq!(info["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
     assert!(run(&["--init", "cfg"]).status.success());
     assert_eq!(

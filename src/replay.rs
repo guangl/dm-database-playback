@@ -1,175 +1,80 @@
+//! Ordered replay. Advance execution counts only on OK and records only after
+//! every group in the batch has been acknowledged.
 use crate::{
-    bindings::Execution,
-    config::{Config, SessionMode},
-    executor::{self, Session},
-    report::{Dispatch, Journal},
-    source::{DuckDbRows, Location, SourceSession},
+    config::Config,
+    executor::Sessions,
+    record::SourceSession,
+    report::{Counts, Report},
+    source::Input,
 };
 use anyhow::{Context, Result};
 use serde_json::json;
-use std::{
-    collections::{HashMap, hash_map::Entry},
-    future::Future,
-    num::NonZeroU64,
-    path::Path,
-    time::{Duration, Instant},
-};
-use tokio::process::Command;
+use std::path::Path;
 
-async fn bounded<T>(
-    limit: Option<NonZeroU64>,
-    operation: &str,
-    work: impl Future<Output = Result<T>>,
-) -> Result<T> {
-    match limit {
-        Some(ms) => tokio::time::timeout(Duration::from_millis(ms.get()), work)
-            .await
-            .with_context(|| format!("{operation} timed out after {ms} ms"))?,
-        None => work.await,
-    }
-}
-
-pub async fn run(config: Config, report: Option<&Path>) -> Result<(u64, u64)> {
-    let mut journal = Journal::create(report)?;
-    journal.event(|| json!({"status":"started"}))?;
+pub async fn run(config: &Config, path: Option<&Path>) -> Result<Counts> {
+    let mut report = Report::create(path, "replay")?;
+    report.started()?;
     let result = tokio::select! {
-        result = replay(&config, &mut journal) => result,
-        signal = tokio::signal::ctrl_c() => {
-            signal.context("listen for interrupt")?;
-            Err(anyhow::anyhow!("interrupted; any dispatched execution without acknowledgement has unknown outcome"))
-        }
+        result = replay(config, &mut report) => result,
+        result = interrupt() => result,
     };
-    match &result {
-        Ok((records, executions)) => journal
-            .event(|| json!({"status":"completed","records":records,"executions":executions}))?,
-        Err(error) => {
-            journal.event(|| json!({"status":"incomplete","error":format!("{error:#}")}))?
-        }
-    }
+    report.finished(&result)?;
     result
 }
 
-struct Sessions {
-    command: Command,
-    open: HashMap<SourceSession, Session>,
-    timeout: Option<NonZeroU64>,
-    mode: SessionMode,
+async fn interrupt() -> Result<Counts> {
+    tokio::signal::ctrl_c()
+        .await
+        .context("listen for interrupt")?;
+    anyhow::bail!(
+        "interrupted; any dispatched execution without acknowledgement has unknown outcome"
+    )
 }
 
-impl Sessions {
-    async fn get(&mut self, source: &SourceSession) -> Result<&mut Session> {
-        let key = match self.mode {
-            SessionMode::Single => SourceSession::default(),
-            SessionMode::Source => source.clone(),
-        };
-        Ok(match self.open.entry(key) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let session = bounded(
-                    self.timeout,
-                    "executor startup",
-                    Session::start(&mut self.command),
-                )
-                .await?;
-                entry.insert(session)
-            }
-        })
-    }
-
-    async fn finish(self) -> Result<()> {
-        for session in self.open.into_values() {
-            bounded(self.timeout, "executor finalization", session.finish()).await?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Default)]
-struct Progress {
-    records: u64,
-    executions: u64,
-}
-
-impl Progress {
-    async fn dispatch(
-        &mut self,
-        config: &Config,
-        session: &mut Session,
-        journal: &mut Journal,
-        location: &Location,
-        execution: Execution,
-    ) -> Result<()> {
-        let record = self.records + 1;
-        let groups = execution.count();
-        let prefix = session.prefix(execution.control(), location.auto_commit());
-        for (i, frame) in execution.frames(config.executor.interface).enumerate() {
-            let group = i + 1;
-            let dispatch = Dispatch {
-                location,
-                record,
-                group,
-                groups,
-                started: Instant::now(),
-            };
-            dispatch.log(journal, "dispatching")?;
-            if let Err(error) = bounded(
-                config.replay.statement_timeout_ms,
-                "statement",
-                session.execute(prefix, &frame),
-            )
-            .await
-            {
-                dispatch.log(journal, "unknown")?;
-                return Err(error).with_context(|| format!(
-                    "incomplete at row {record}, {} acknowledged records, group {group}/{groups}, {} acknowledged executions; outcome unknown at {}",
-                    self.records, self.executions, json!(location)));
-            }
-            self.executions += 1;
-            dispatch.log(journal, "acknowledged")?;
-        }
-        self.records = record;
-        Ok(())
-    }
-}
-
-async fn replay(config: &Config, journal: &mut Journal) -> Result<(u64, u64)> {
-    let workspace = tempfile::tempdir()?;
-    let mut sessions = Sessions {
-        command: executor::command(config, workspace.path())?,
-        open: HashMap::new(),
-        timeout: config.replay.connect_timeout_ms,
-        mode: config.replay.session_mode,
-    };
-    log::debug!(
-        "starting replay with {:?} executor",
-        config.executor.interface
-    );
-    let mut rows = DuckDbRows::open(config)?;
-    let mut progress = Progress::default();
-    while let Some(row) = rows.next().await.with_context(|| {
+async fn replay(config: &Config, report: &mut Report) -> Result<Counts> {
+    let mut sessions = Sessions::prepare(config)?;
+    let interface = config.executor.interface;
+    log::debug!("starting replay with {interface:?} executor");
+    let mut input = Input::open(&config.source, config.replay.session_mode)?;
+    let mut counts = Counts::default();
+    while let Some(row) = input.next().await.with_context(|| {
         format!(
             "input stopped after {} acknowledged records",
-            progress.records
+            counts.records
         )
     })? {
-        let (location, execution) = row.require(progress.records, "acknowledged")?;
+        let (location, execution) = row.require(counts.records, "acknowledged")?;
         let session = sessions
             .get(&location.session)
             .await
             .with_context(|| format!("opening session at {}", json!(location)))?;
-        progress
-            .dispatch(config, session, journal, &location, execution)
-            .await?;
+        let prefix = session.prefix(execution.control(), location.auto_commit());
+        let record = counts.records + 1;
+        let groups = execution.count();
+        for (index, frame) in execution.frames(interface).enumerate() {
+            let group = index + 1;
+            let event = report.dispatch(&location, record, group, groups)?;
+            if let Err(error) = session.execute(prefix, &frame).await {
+                event.unknown()?;
+                return Err(error).with_context(|| format!(
+                    "incomplete at row {record}, {} acknowledged records, group {group}/{groups}, {} acknowledged executions; outcome unknown at {}",
+                    counts.records, counts.executions, json!(location)
+                ));
+            }
+            counts.executions += 1;
+            event.acknowledged()?;
+        }
+        counts.records = record;
     }
-    // An empty input still validates the configured driver and target.
-    if progress.records == 0 {
+    // An empty input still verifies that the selected driver can connect.
+    if counts.records == 0 {
         sessions.get(&SourceSession::default()).await?;
     }
     sessions.finish().await.with_context(|| {
         format!(
             "executor finalization failed after {} records",
-            progress.records
+            counts.records
         )
     })?;
-    Ok((progress.records, progress.executions))
+    Ok(counts)
 }

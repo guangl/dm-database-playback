@@ -1,10 +1,16 @@
-//! Decode a single sqllog2db PARAMS group, preserving SQL types and LOB policy.
-use super::{frame::hex, sql::quoted_end};
+//! Parse a sqllog2db PARAMS row without choosing a driver or encoding a request.
+use super::sql::quoted_end;
 use crate::config::OmittedLob;
 use anyhow::{Context, Result, bail, ensure};
 
+pub(super) enum Value {
+    Null,
+    Text(String),
+    BinaryHex(String),
+}
+
 pub(super) struct Parameter {
-    pub frame: String,
+    pub value: Value,
     pub cast: Option<String>,
 }
 
@@ -35,27 +41,27 @@ fn decimal_size(value: &str) -> Option<(i64, i64)> {
     (precision <= 38).then_some((precision, scale))
 }
 
-fn parameter(kind: &str, value: &str, quoted: bool) -> Result<Parameter> {
+fn parameter(kind: String, value: String, quoted: bool) -> Result<Parameter> {
     let null = !quoted && (value.is_empty() || value.eq_ignore_ascii_case("NULL"));
-    let binary = matches!(kind, "BINARY" | "VARBINARY" | "BLOB" | "IMAGE");
-    let cast = match kind {
+    let binary = matches!(kind.as_str(), "BINARY" | "VARBINARY" | "BLOB" | "IMAGE");
+    let cast = match kind.as_str() {
         "CHAR" | "VARCHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR" | "NVARCHAR2" | "TEXT" | "CLOB"
         | "NCLOB" | "NULL" => None,
         _ if binary => None,
         "INT" | "INTEGER" | "BIGINT" | "SMALLINT" | "TINYINT" | "BIT" | "REAL" | "FLOAT"
-        | "DOUBLE" | "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" => Some(kind.to_owned()),
+        | "DOUBLE" | "DATE" | "TIME" | "TIMESTAMP" | "DATETIME" => Some(kind),
         "DEC" | "DECIMAL" | "NUMERIC" | "NUMBER" if !null => {
             let (precision, scale) =
-                decimal_size(value).context("invalid or unrepresentable decimal parameter")?;
+                decimal_size(&value).context("invalid or unrepresentable decimal parameter")?;
             Some(format!("DECIMAL({precision},{scale})"))
         }
         "DEC" | "DECIMAL" | "NUMERIC" | "NUMBER" => Some("DECIMAL".into()),
         _ => bail!("unsupported PARAMS type {kind}"),
     };
-    let frame = if binary && value.is_empty() && !quoted {
+    let value = if binary && value.is_empty() && !quoted {
         bail!("binary payload omitted from log");
     } else if null {
-        "N".into()
+        Value::Null
     } else if binary {
         let data = value
             .strip_prefix("0x")
@@ -65,11 +71,11 @@ fn parameter(kind: &str, value: &str, quoted: bool) -> Result<Parameter> {
             data.len() % 2 == 0 && data.bytes().all(|b| b.is_ascii_hexdigit()),
             "invalid binary parameter"
         );
-        format!("B{data}")
+        Value::BinaryHex(data.to_owned())
     } else {
-        format!("S{}", hex(value.as_bytes()))
+        Value::Text(value)
     };
-    Ok(Parameter { frame, cast })
+    Ok(Parameter { value, cast })
 }
 
 #[derive(Debug)]
@@ -122,6 +128,46 @@ fn quoted_parameter(text: &str) -> Result<(String, &str)> {
     Ok((text[1..end - 1].to_owned(), text[end..].trim_start()))
 }
 
+fn entry<'a>(
+    body: &'a str,
+    omitted: &mut Vec<(usize, String)>,
+) -> Result<(usize, Parameter, &'a str)> {
+    let (seq, rest) = body
+        .strip_prefix('(')
+        .and_then(|s| s.split_once(','))
+        .context("invalid PARAMS sequence")?;
+    let seq: usize = seq.trim().parse().context("invalid SEQNO")?;
+    let (kind, rest) = rest.split_once(',').context("missing PARAMS type")?;
+    let rest = rest.trim_start();
+    let quoted = rest.starts_with('\'');
+    let (value, rest) = if quoted {
+        quoted_parameter(rest)?
+    } else {
+        let end = rest.find(')').context("unterminated PARAMS entry")?;
+        (rest[..end].trim().to_owned(), &rest[end..])
+    };
+    let kind = kind.trim().to_ascii_uppercase();
+    let parameter = if !quoted
+        && value.is_empty()
+        && matches!(kind.as_str(), "BLOB" | "IMAGE" | "CLOB" | "NCLOB" | "TEXT")
+    {
+        let value = if matches!(kind.as_str(), "BLOB" | "IMAGE") {
+            Value::BinaryHex(value)
+        } else {
+            Value::Text(value)
+        };
+        omitted.push((seq, kind));
+        Parameter { value, cast: None }
+    } else {
+        parameter(kind, value, quoted)?
+    };
+    let rest = rest
+        .strip_prefix(')')
+        .context("invalid PARAMS entry")?
+        .trim();
+    Ok((seq, parameter, rest))
+}
+
 pub(super) fn parse(sql: &str, policy: OmittedLob) -> Result<(Vec<Parameter>, usize)> {
     let (header, body) = sql.split_once("={").context("invalid PARAMS header")?;
     ensure!(
@@ -135,45 +181,12 @@ pub(super) fn parse(sql: &str, policy: OmittedLob) -> Result<(Vec<Parameter>, us
     let mut entries = Vec::new();
     let mut omitted = Vec::new();
     while !body.is_empty() {
-        let (seq, rest) = body
-            .strip_prefix('(')
-            .and_then(|s| s.split_once(','))
-            .context("invalid PARAMS sequence")?;
-        let seq: usize = seq.trim().parse().context("invalid SEQNO")?;
-        let (kind, rest) = rest.split_once(',').context("missing PARAMS type")?;
-        let rest = rest.trim_start();
-        let quoted = rest.starts_with('\'');
-        let (value, rest) = if quoted {
-            quoted_parameter(rest)?
-        } else {
-            let end = rest.find(')').context("unterminated PARAMS entry")?;
-            (rest[..end].trim().to_owned(), &rest[end..])
-        };
-        let kind = kind.trim().to_ascii_uppercase();
-        if !quoted
-            && value.is_empty()
-            && matches!(kind.as_str(), "BLOB" | "IMAGE" | "CLOB" | "NCLOB" | "TEXT")
-        {
-            let binary = matches!(kind.as_str(), "BLOB" | "IMAGE");
-            entries.push((
-                seq,
-                Parameter {
-                    frame: if binary { "B" } else { "S" }.to_owned(),
-                    cast: None,
-                },
-            ));
-            omitted.push((seq, kind));
-        } else {
-            entries.push((seq, parameter(&kind, &value, quoted)?));
-        }
-        body = rest
-            .strip_prefix(')')
-            .context("invalid PARAMS entry")?
-            .trim();
-        if body.is_empty() {
+        let (seq, parameter, rest) = entry(body, &mut omitted)?;
+        entries.push((seq, parameter));
+        if rest.is_empty() {
             break;
         }
-        body = body
+        body = rest
             .strip_prefix(',')
             .context("missing PARAMS separator")?
             .trim_start();
@@ -197,7 +210,6 @@ pub(super) fn parse(sql: &str, policy: OmittedLob) -> Result<(Vec<Parameter>, us
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn validates_log_entries_and_types() {
         for input in [
@@ -211,6 +223,9 @@ mod tests {
             "(0,MYSTERY,0)",
             "(0,DEC,3+5)",
             "(0,INT,0),",
+            "(0,BINARY, )",
+            "(0,VARCHAR,'a'bad), (1,VARCHAR,'b')",
+            "(0,INT,1) (1,INT,2)",
         ] {
             assert!(
                 parse(
@@ -221,7 +236,13 @@ mod tests {
                 "{input}"
             );
         }
-        assert_eq!(parameter("DEC", "NULL", false).unwrap().frame, "N");
+        let decimal = parameter("DEC".into(), "NULL".into(), false).unwrap();
+        assert!(matches!(decimal.value, Value::Null));
+        assert_eq!(decimal.cast.as_deref(), Some("DECIMAL"));
+    }
+
+    #[test]
+    fn decimal_width_is_exact() {
         assert_eq!(decimal_size("-1.230E+4"), Some((5, 0)));
         assert_eq!(decimal_size(".030e-2"), Some((5, 5)));
         assert_eq!(decimal_size("1e38"), None);

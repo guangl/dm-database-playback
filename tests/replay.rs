@@ -62,14 +62,7 @@ fn empty_source_completes_and_missing_table_fails() {
         String::from_utf8_lossy(&out.stdout).trim(),
         "completed: 0 records"
     );
-    let file = dir.path().join("run.toml");
-    fs::write(
-        &file,
-        fs::read_to_string(&file)
-            .unwrap()
-            .replace("events", "absent"),
-    )
-    .unwrap();
+    replace_config(dir.path(), "events", "absent");
     assert!(String::from_utf8_lossy(&replay(dir.path()).stderr).contains("DuckDB query failed"));
 }
 
@@ -140,14 +133,7 @@ fn missing_file_local_binding_stops_before_executing_the_row() {
         ) r(seq,source_log,sess_id,statement,sql)
     "#,
     );
-    let config = dir.path().join("run.toml");
-    fs::write(
-        &config,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("[source]", "[source]\nfile_column='source_log'"),
-    )
-    .unwrap();
+    replace_config(dir.path(), "[source]", "[source]\nfile_column='source_log'");
     let out = replay(dir.path());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
@@ -270,6 +256,32 @@ fn batch_errors_report_the_group_and_stop_at_the_last_acknowledgement() {
         assert!(err.contains(diagnostic), "{err}");
         assert_eq!(observed_values(dir.path()), expected);
     }
+}
+
+fn replace_config(dir: &std::path::Path, from: &str, to: &str) {
+    let file = dir.join("run.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains(from));
+    fs::write(file, text.replace(from, to)).unwrap();
+}
+
+#[cfg(unix)]
+fn configure_worker(dir: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let worker = dir.join("worker");
+    if !worker.exists() {
+        replace_config(dir, r#"module = "sqlite3""#, "runtime='./worker'");
+    }
+    fs::write(&worker, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(worker, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn read_events(file: &std::path::Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 fn set_options(dir: &std::path::Path, options: &str) {

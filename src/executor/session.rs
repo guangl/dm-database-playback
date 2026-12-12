@@ -1,6 +1,6 @@
 use crate::bindings::Control;
 use anyhow::{Context, Result, ensure};
-use std::process::Stdio;
+use std::{num::NonZeroU64, process::Stdio};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -9,13 +9,17 @@ use tokio::{
 /// Owns one executor connection from READY to the final exit status.
 pub struct Session {
     tracked: bool,
+    statement_timeout_ms: Option<NonZeroU64>,
     child: Child,
     requests: ChildStdin,
     responses: BufReader<ChildStdout>,
 }
 
 impl Session {
-    pub async fn start(command: &mut Command) -> Result<Self> {
+    pub async fn start(
+        command: &mut Command,
+        statement_timeout_ms: Option<NonZeroU64>,
+    ) -> Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -26,6 +30,7 @@ impl Session {
         let responses = BufReader::new(child.stdout.take().expect("piped executor stdout"));
         let mut session = Self {
             tracked: false,
+            statement_timeout_ms,
             child,
             requests,
             responses,
@@ -72,6 +77,15 @@ impl Session {
     }
 
     pub async fn execute(&mut self, prefix: &str, frame: &str) -> Result<()> {
+        super::bounded(
+            self.statement_timeout_ms,
+            "statement",
+            self.exchange(prefix, frame),
+        )
+        .await
+    }
+
+    async fn exchange(&mut self, prefix: &str, frame: &str) -> Result<()> {
         self.requests.write_all(prefix.as_bytes()).await?;
         self.requests.write_all(frame.as_bytes()).await?;
         self.requests.write_all(b"\n").await?;

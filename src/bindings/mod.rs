@@ -2,10 +2,12 @@
 mod frame;
 mod params;
 mod sql;
+#[cfg(test)]
+mod tests;
 
 use crate::{
     config::OmittedLob,
-    source::{Location, SourceSession},
+    record::{Location, SourceSession},
 };
 use anyhow::{Context, Result, ensure};
 pub use params::OmittedValues;
@@ -137,7 +139,7 @@ impl Bindings {
     pub fn bind(&mut self, location: &Location, sql: String) -> Result<Execution> {
         ensure!(!sql.trim().is_empty(), "invalid or null SQL");
         let template = Template::parse(sql).inspect_err(|_| {
-            // An invalid marker still ends the batch. Never append the next
+            // An invalid SQL template still ends the batch. Never append the next
             // execution's parameters to this batch during a full audit.
             let _ = self.take(location);
         })?;
@@ -187,53 +189,5 @@ impl Execution {
 
     pub fn count(&self) -> usize {
         self.groups.len().max(1)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::frame::hex;
-    use super::*;
-    use crate::config::Interface;
-
-    #[test]
-    fn isolates_files_and_validates_slots() {
-        let mut bindings = Bindings::default();
-        let mut location = Location {
-            input_row: 1,
-            statement: Some("s".into()),
-            trx_id: Some("1".into()),
-            sort_key: serde_json::json!([1]),
-            session: SourceSession {
-                sess_id: Some("a".into()),
-                scope: Some("a".into()),
-                ep: None,
-            },
-        };
-        bindings
-            .push(
-                &location,
-                Ok("PARAMS(SEQNO, TYPE, DATA)={(0,VARCHAR,'x'),(1,INT,42)}"),
-            )
-            .unwrap();
-        for (scope, sql) in [
-            ("b", "select ?"),
-            ("a", "select ?"),
-            ("a", "select :0"),
-            ("a", "select :1,?"),
-        ] {
-            location.session.scope = Some(scope.into());
-            assert!(bindings.bind(&location, sql.into()).is_err());
-        }
-        let execution = bindings
-            .bind(&location, "select :2,:1 as \"?\", ':8'".into())
-            .unwrap();
-        assert_eq!(
-            execution.frames(Interface::Csharp).next().unwrap(),
-            format!(
-                "{}\tS3432\tS78",
-                hex(b"select CAST(:p1 AS INT),:p2 as \"?\", ':8'")
-            )
-        );
     }
 }

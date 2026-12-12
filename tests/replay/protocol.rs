@@ -1,15 +1,9 @@
-use super::{fixture, invoke, set_options};
-use std::{fs, os::unix::fs::PermissionsExt};
+use super::{configure_worker, fixture, invoke, read_events, set_options};
+use std::fs;
 
 #[test]
 fn protocol_failures_never_report_completion() {
     let dir = fixture("create table events as select 1 seq, 'select 1' sql");
-    let config = dir.path().join("run.toml");
-    let contents = fs::read_to_string(&config)
-        .unwrap()
-        .replace("module = \"sqlite3\"", "runtime = './worker'");
-    fs::write(config, contents).unwrap();
-    let worker = dir.path().join("worker");
     for (script, expected) in [
         ("echo READY", "invalid driver readiness response"),
         ("echo 'READY    '", "invalid driver readiness response"),
@@ -30,8 +24,7 @@ fn protocol_failures_never_report_completion() {
             "finalization failed after 1 records",
         ),
     ] {
-        fs::write(&worker, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        configure_worker(dir.path(), script);
         let result = invoke(dir.path(), &["--report", "run.jsonl"]);
         let report = fs::read_to_string(dir.path().join("run.jsonl")).unwrap();
         fs::remove_file(dir.path().join("run.jsonl")).unwrap();
@@ -59,16 +52,7 @@ fn deadlines_leave_incomplete_journal() {
     ] {
         let dir = fixture("create table events as select 1 seq, 'select 1' sql");
         let p = dir.path();
-        let file = p.join("run.toml");
-        fs::write(
-            &file,
-            fs::read_to_string(&file)
-                .unwrap()
-                .replace("module = \"sqlite3\"", "runtime='./stall'"),
-        )
-        .unwrap();
-        fs::write(p.join("stall"), format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(p.join("stall"), fs::Permissions::from_mode(0o755)).unwrap();
+        configure_worker(p, script);
         set_options(p, setting);
         let out = invoke(p, &["--report", "journal"]);
         assert!(!out.status.success());
@@ -79,4 +63,30 @@ fn deadlines_leave_incomplete_journal() {
             setting.starts_with("statement")
         );
     }
+}
+
+#[test]
+fn interrupt_before_acknowledgement_records_incomplete() {
+    let dir = fixture("create table events as select 1 seq, 'select 1' sql");
+    let p = dir.path();
+    // The test worker signals its own controller after receiving the first request.
+    configure_worker(
+        p,
+        "echo 'READY test'; read -r sql; kill -INT \"$PPID\"; cat >/dev/null",
+    );
+    set_options(p, "statement_timeout_ms=10000");
+    let result = invoke(p, &["--report", "journal"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let journal = read_events(&p.join("journal"));
+    assert_eq!(journal.len(), 3);
+    assert_eq!(journal[0]["status"], "started");
+    assert_eq!(journal[1]["status"], "dispatching");
+    assert_eq!(journal[2]["status"], "incomplete");
+    assert!(
+        journal[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted")
+    );
 }

@@ -11,7 +11,7 @@ static int digit(int ch) {
     return -1;
 }
 
-static int decode(char *field, size_t *length) {
+static int decode_hex(char *field, size_t *length) {
     *length = 0;
     for (char *p = field; *p; p += 2) {
         int high = digit(p[0]), low = digit(p[1]);
@@ -22,37 +22,59 @@ static int decode(char *field, size_t *length) {
     return 0;
 }
 
-static int dispatch(char *line, replay_execute execute, int (*set_auto)(int)) {
-    int mode = 0;
+/* Like a split on tabs, preserving empty fields so invalid frames are rejected. */
+static char *take_field(char **cursor) {
+    char *field = *cursor;
+    char *tab = strchr(field, '\t');
+    if (tab) *tab++ = '\0';
+    *cursor = tab;
+    return field;
+}
+
+static int decode_frame(char *line, replay_frame *frame) {
     if (line[0] && line[1] == ':') {
-        mode = line[0];
-        if ((line[0] == 'A' || line[0] == 'M') && set_auto(line[0] == 'A')) return 1;
+        frame->mode = line[0];
         line += 2;
     }
-    size_t count = 0, length;
-    for (char *p = line; *p; p++) if (*p == '\t') count++;
-    if (count > UINT16_MAX) return 1;
-    replay_param *params = count ? calloc(count, sizeof(*params)) : NULL;
-    if (count && !params) return 1;
-    char *next = strchr(line, '\t');
-    if (next) *next++ = 0;
-    int error = decode(line, &length) || !length || memchr(line, 0, length);
-    for (size_t i = 0; !error && i < count; i++) {
-        char *field = next;
-        next = strchr(field, '\t');
-        if (next) *next++ = 0;
-        params[i].kind = *field;
-        if (*field == 'N' && !field[1]) continue;
-        params[i].data = field + 1;
-        error = (*field != 'S' && *field != 'B') || decode(params[i].data, &params[i].length);
+    frame->sql = take_field(&line);
+    size_t length;
+    if (decode_hex(frame->sql, &length) || !length || memchr(frame->sql, 0, length)) return 1;
+    if (!line) return 0;
+
+    /* Both drivers use 16-bit, one-based parameter indices. */
+    frame->count = 1;
+    for (char *p = line; *p; p++) {
+        if (*p == '\t' && ++frame->count > UINT16_MAX) return 1;
     }
-    if (error) fputs("invalid SQL frame or parameter\n", stderr);
-    else error = execute(mode, line, params, count);
-    free(params);
+    frame->params = calloc(frame->count, sizeof(*frame->params));
+    if (!frame->params) return 1;
+    for (size_t i = 0; i < frame->count; i++) {
+        replay_param *param = &frame->params[i];
+        char *field = take_field(&line);
+        param->kind = *field;
+        param->data = field + 1;
+        if (*field == 'N' && !field[1]) continue;
+        if (*field != 'S' && *field != 'B') return 1;
+        if (decode_hex(param->data, &param->length)) return 1;
+    }
+    return 0;
+}
+
+static int dispatch(char *line, replay_session *session) {
+    replay_frame frame = {0};
+    int error = decode_frame(line, &frame);
+    if (error) {
+        fputs("invalid SQL frame or parameter\n", stderr);
+    } else if (frame.mode == 'A' || frame.mode == 'M') {
+        /* Enabling auto-commit may commit prior work. Decode the whole frame first. */
+        error = replay_set_auto(session, frame.mode == 'A');
+    }
+    if (!error) error = replay_execute(session, &frame);
+    free(frame.params);
     return error;
 }
 
-int replay_stream(replay_execute execute, int (*set_auto)(int)) {
+int replay_stream(replay_session *session) {
     size_t capacity = 4096, length = 0;
     char *line = malloc(capacity);
     int ch, result = 1;
@@ -61,7 +83,7 @@ int replay_stream(replay_execute execute, int (*set_auto)(int)) {
     while ((ch = fgetc(stdin)) != EOF) {
         if (ch == '\n') {
             line[length] = 0;
-            if (dispatch(line, execute, set_auto)) goto done;
+            if (dispatch(line, session)) goto done;
             if (puts("OK") == EOF || fflush(stdout)) goto done;
             length = 0;
             continue;

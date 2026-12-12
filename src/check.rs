@@ -1,27 +1,26 @@
-//! Offline validation never opens an executor or reads target credentials.
+//! Offline validation. Never start an executor or render a driver request.
 use crate::{
     config::Config,
-    report::Journal,
-    source::{DuckDbRows, Location, SourceSession},
+    record::{Location, SourceSession},
+    report::{Counts, Report},
+    source::Input,
 };
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
 use std::{collections::HashSet, path::Path};
 
 #[derive(Default)]
-struct Stats {
-    records: u64,
-    executions: u64,
-    errors: u64,
+struct Summary {
+    valid: Counts,
     sessions: HashSet<SourceSession>,
     unidentified: u64,
     automatic: u64,
     manual: u64,
     unspecified: u64,
+    errors: u64,
 }
 
-impl Stats {
-    fn count(&mut self, location: Location, groups: usize) {
+impl Summary {
+    fn observe(&mut self, location: Location, groups: usize) {
         match location.auto_commit() {
             Some(true) => self.automatic += 1,
             Some(false) => self.manual += 1,
@@ -32,65 +31,56 @@ impl Stats {
         } else {
             self.unidentified += 1;
         }
-        self.records += 1;
-        self.executions += groups as u64;
+        self.valid.records += 1;
+        self.valid.executions += groups as u64;
     }
 
-    fn progress(&self) -> String {
+    fn stopped(&self) -> String {
         format!(
             "check stopped after {} records, {} executions, {} identified source sessions",
-            self.records,
-            self.executions,
+            self.valid.records,
+            self.valid.executions,
             self.sessions.len()
         )
     }
 }
 
-pub async fn run(config: &Config, report: Option<&Path>) -> Result<()> {
-    let mut rows = DuckDbRows::open(config)?;
-    let mut journal = Journal::create(report)?;
-    let mut stats = Stats::default();
-    while let Some(row) = rows.next().await.with_context(|| stats.progress())? {
-        if report.is_some()
-            && let Err(error) = &row.execution
+pub async fn run(config: &Config, path: Option<&Path>) -> Result<()> {
+    let mode = config.replay.session_mode;
+    let mut input = Input::open(&config.source, mode)?;
+    let mut report = Report::create(path, "check")?;
+    let mut summary = Summary::default();
+    while let Some(row) = input.next().await.with_context(|| summary.stopped())? {
+        if let Err(error) = &row.execution
+            && path.is_some()
         {
-            stats.errors += 1;
-            journal.input_error(&row.location, error)?;
+            report.input_error(&row.location, error)?;
+            summary.errors += 1;
             continue;
         }
         let (location, execution) = row
-            .require(stats.records, "checked")
-            .with_context(|| stats.progress())?;
-        stats.count(location, execution.count());
+            .require(summary.valid.records, "checked")
+            .with_context(|| summary.stopped())?;
+        summary.observe(location, execution.count());
     }
-    let Stats {
+    let empty_lobs = input.empty_lob_values();
+    report.check_finished(&summary.valid, summary.errors, empty_lobs)?;
+    let Counts {
         records,
         executions,
-        errors,
-        sessions,
-        unidentified,
-        automatic,
-        manual,
-        unspecified,
-    } = stats;
-    let empty = rows.empty_lob_values();
-    journal.event(|| {
-        json!({
-            "status": "check_finished",
-            "valid_records": records,
-            "valid_executions": executions,
-            "input_errors": errors,
-            "empty_lob_values": empty
-        })
-    })?;
+    } = summary.valid;
     ensure!(
-        errors == 0,
-        "input check found {errors} errors; {records} valid records, {executions} valid executions (see report)"
+        summary.errors == 0,
+        "input check found {} errors; {records} valid records, {executions} valid executions (see report)",
+        summary.errors
     );
     println!(
-        "checked: {records} records, {executions} executions, {} identified source sessions, {unidentified} records without session id; session mode: {:?}; transaction records: {automatic} auto-commit, {manual} manual, {unspecified} unspecified; {empty} omitted LOB values bound empty",
-        sessions.len(),
-        config.replay.session_mode
+        "checked: {records} records, {executions} executions, {} identified source sessions, {} records without session id; session mode: {mode:?}; transaction records: {} auto-commit, {} manual, {} unspecified; {empty_lobs} omitted LOB values bound empty",
+        summary.sessions.len(),
+        summary.unidentified,
+        summary.automatic,
+        summary.manual,
+        summary.unspecified,
     );
     Ok(())
 }

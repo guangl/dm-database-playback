@@ -1,6 +1,11 @@
-//! Locate positional SQL markers and recognize transaction control statements.
+//! SQL scanning for placeholders and transaction statements.
 use anyhow::{Context, Result, ensure};
 use std::ops::Range;
+
+pub(super) struct Marker {
+    pub range: Range<usize>,
+    pub index: usize,
+}
 
 pub(super) fn quoted_end(s: &str, quote: u8) -> Option<usize> {
     let mut pos = 1;
@@ -12,6 +17,13 @@ pub(super) fn quoted_end(s: &str, quote: u8) -> Option<usize> {
         pos += 1;
     }
     None
+}
+
+fn comment_len(sql: &str) -> Option<usize> {
+    if sql.starts_with("--") {
+        return Some(sql.find(['\r', '\n']).unwrap_or(sql.len()));
+    }
+    sql.strip_prefix("/*")?.find("*/").map(|n| n + 4)
 }
 
 /// Skip quoted SQL and comments. Return the byte range and optional zero-based ordinal.
@@ -37,14 +49,8 @@ fn next_marker(sql: &str, cursor: &mut usize) -> Result<Option<(Range<usize>, Op
                     .map_or(bytes.len(), |(_, tail)| bytes.len() - tail.len());
             }
             q @ (b'\'' | b'"') => *cursor += quoted_end(&sql[start..], q).unwrap_or(rest.len()),
-            b'-' if rest.starts_with(b"--") => {
-                *cursor += rest
-                    .iter()
-                    .position(|&c| c == b'\n' || c == b'\r')
-                    .unwrap_or(rest.len())
-            }
-            b'/' if rest.starts_with(b"/*") => {
-                *cursor += sql[start + 2..].find("*/").map_or(rest.len(), |n| n + 4)
+            b'-' | b'/' if rest.starts_with(b"--") || rest.starts_with(b"/*") => {
+                *cursor += comment_len(&sql[start..]).unwrap_or(rest.len());
             }
             b'?' => {
                 *cursor += 1;
@@ -64,22 +70,34 @@ fn next_marker(sql: &str, cursor: &mut usize) -> Result<Option<(Range<usize>, Op
     Ok(None)
 }
 
-fn skip_trivia(mut sql: &str) -> &str {
-    loop {
-        sql = sql.trim_start();
-        if let Some(comment) = sql.strip_prefix("--") {
-            sql = comment
-                .split_once(['\n', '\r'])
-                .map_or("", |(_, rest)| rest);
-        } else if let Some((_, rest)) = sql
-            .strip_prefix("/*")
-            .and_then(|comment| comment.split_once("*/"))
-        {
-            sql = rest;
-        } else {
-            return sql;
-        }
+/// Numbered slots may be repeated or out of order. The highest ordinal
+/// determines the required parameter count, not the number of occurrences.
+fn markers(sql: &str) -> Result<(Vec<Marker>, usize)> {
+    let mut cursor = 0;
+    let mut markers = Vec::new();
+    let mut numbered = None;
+    let mut required = 0;
+    while let Some((range, ordinal)) = next_marker(sql, &mut cursor)? {
+        let colon = ordinal.is_some();
+        ensure!(
+            numbered
+                .replace(colon)
+                .is_none_or(|previous| previous == colon),
+            "mixed placeholder styles"
+        );
+        let index = ordinal.unwrap_or(markers.len());
+        required = required.max(index + 1);
+        markers.push(Marker { range, index });
     }
+    Ok((markers, required))
+}
+
+fn skip_trivia(mut sql: &str) -> &str {
+    sql = sql.trim_start();
+    while let Some(len) = comment_len(sql) {
+        sql = sql[len..].trim_start();
+    }
+    sql
 }
 
 fn skip_separators(mut sql: &str) -> &str {
@@ -140,29 +158,16 @@ impl Control {
 
 pub(super) struct Template {
     pub sql: String,
-    pub markers: Vec<(Range<usize>, usize)>,
+    pub markers: Vec<Marker>,
     pub required: usize,
     pub control: Control,
 }
 
 impl Template {
     pub fn parse(sql: String) -> Result<Self> {
-        let mut cursor = 0;
-        let mut markers = Vec::new();
-        let mut numbered = None;
-        let mut required = 0;
-        while let Some((range, ordinal)) = next_marker(&sql, &mut cursor)? {
-            let colon = ordinal.is_some();
-            ensure!(
-                numbered
-                    .replace(colon)
-                    .is_none_or(|previous| previous == colon),
-                "mixed placeholder styles"
-            );
-            let index = ordinal.unwrap_or(markers.len());
-            required = required.max(index + 1);
-            markers.push((range, index));
-        }
+        // NUL is legal in bound binary data but cannot cross a C SQL API.
+        ensure!(!sql.contains('\0'), "SQL contains a NUL byte");
+        let (markers, required) = markers(&sql)?;
         Ok(Self {
             control: Control::classify(&sql),
             sql,
@@ -203,6 +208,20 @@ mod tests {
         assert_eq!(template.markers.len(), 2);
         for sql in ["select :0", "select :1, ?"] {
             assert!(Template::parse(sql.into()).is_err());
+        }
+    }
+
+    #[test]
+    fn supports_alternate_quote_delimiters_and_line_endings() {
+        let sql = r#"select q'[it''s a ? :1]', Q'(? :2)', q'{?}', q'<?>', q'!? !', "?", '?:2' /* ? */ -- ?"#;
+        assert!(markers(sql).unwrap().0.is_empty());
+        for end in ["\n", "\r", "\r\n"] {
+            let query = format!("-- ignored :1{end}select ? /* :2 */");
+            let (markers, required) = markers(&query).unwrap();
+            assert_eq!(required, 1);
+            assert_eq!(&query[markers[0].range.clone()], "?");
+            let rollback = format!("; -- trace{end}rollback work; -- done");
+            assert_eq!(Control::classify(&rollback), Control::Rollback);
         }
     }
 }

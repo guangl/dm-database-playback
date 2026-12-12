@@ -1,4 +1,4 @@
-use super::{fixture, invoke, observed_values, replay, set_options};
+use super::{fixture, invoke, observed_values, read_events, replace_config, replay, set_options};
 use std::fs;
 
 #[test]
@@ -8,14 +8,7 @@ fn source_sessions_preserve_transactions_and_journal_location() {
         "create table events as select 'file' src,0 ep,* from (values (1,'A','create table observed(v)'),(2,'A','begin'),(3,'A','insert into observed values(1)'),(4,'B','begin'),(5,'A','rollback'),(6,'B','insert into observed values(2)'),(7,'B','commit')) t(seq,sess_id,sql)",
     );
     let p = dir.path();
-    let config = p.join("run.toml");
-    fs::write(
-        &config,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("[source]", "[source]\nfile_column='src'"),
-    )
-    .unwrap();
+    replace_config(p, "[source]", "[source]\nfile_column='src'");
     set_options(
         p,
         "session_mode='source'\nconnect_timeout_ms=15000\nstatement_timeout_ms=15000",
@@ -28,10 +21,7 @@ fn source_sessions_preserve_transactions_and_journal_location() {
     );
     assert_eq!(observed_values(p), "[2]");
     let log = fs::read_to_string(p.join("journal")).unwrap();
-    let events: Vec<serde_json::Value> = log
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
+    let events = read_events(&p.join("journal"));
     assert_eq!(events.len(), 16);
     assert_eq!(
         events[14]["location"],
@@ -55,10 +45,8 @@ fn auto_commit_uses_pending_internal_bindings_and_survives_later_rollback() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("ambiguous pending PARAMS"));
     assert_eq!(observed_values(dir.path()), "[7, 8, 10]");
-    let log = fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
-    let modes: Vec<_> = log
-        .lines()
-        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+    let modes: Vec<_> = read_events(&dir.path().join("events.jsonl"))
+        .into_iter()
         .filter(|v| v["status"] == "acknowledged")
         .map(|v| v["source_auto_commit"].as_bool().unwrap())
         .collect();
@@ -141,4 +129,26 @@ fn first_savepoint_in_a_manual_transaction_is_not_a_commit_boundary() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(observed_values(dir.path()), "[]");
+}
+
+#[test]
+fn source_session_includes_file_and_endpoint() {
+    let dir = fixture(
+        "create table events as select 'same' sess_id, * from (values
+        (1,'a',1,'create temp table t(v int check(v=1))'),
+        (2,'b',1,'create temp table t(v int check(v=2))'),
+        (3,'a',2,'create temp table t(v int check(v=3))'),
+        (4,'a',2,'insert into t values(3)'),
+        (5,'a',1,'insert into t values(1)'),
+        (6,'b',1,'insert into t values(2)')) r(seq,src,ep,sql)",
+    );
+    let p = dir.path();
+    replace_config(p, "[source]", "[source]\nfile_column='src'");
+    set_options(p, "session_mode='source'");
+    let checked = invoke(p, &["--check"]);
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("3 identified source sessions"));
+    let result = invoke(p, &["--log-level", "info"]);
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{log}");
+    assert_eq!(log.matches("loaded driver:").count(), 3);
 }

@@ -19,7 +19,10 @@ static void *library;
 #define DECLARE(name) static __typeof__(&dpi_##name) fn_##name;
 REQUIRED(DECLARE)
 DECLARE(get_con_attr)
-static dhcon connection;
+
+struct replay_session {
+    dhcon connection;
+};
 
 static int load_library(const char *path) {
 #ifdef _WIN32
@@ -46,36 +49,83 @@ static int failed(DPIRETURN rc, sdint2 type, dhandle handle, const char *operati
     return 1;
 }
 
-static int set_auto(int on) {
-    return failed(fn_set_con_attr(connection, DSQL_ATTR_AUTOCOMMIT,
-        on ? (dpointer)DSQL_AUTOCOMMIT_ON : (dpointer)DSQL_AUTOCOMMIT_OFF, 0),
-        DSQL_HANDLE_DBC, connection, "dpi_set_con_attr");
+int replay_set_auto(replay_session *session, int on) {
+    DPIRETURN rc = fn_set_con_attr(session->connection, DSQL_ATTR_AUTOCOMMIT,
+        on ? (dpointer)DSQL_AUTOCOMMIT_ON : (dpointer)DSQL_AUTOCOMMIT_OFF, 0);
+    return failed(rc, DSQL_HANDLE_DBC, session->connection, "dpi_set_con_attr");
 }
 
-static int execute(int mode, const char *sql, const replay_param *params, size_t count) {
-    (void)mode;
+static int prepare(dhstmt stmt, const replay_frame *frame, slength *lengths) {
+    DPIRETURN rc = fn_prepare(stmt, (sdbyte *)frame->sql);
+    if (failed(rc, DSQL_HANDLE_STMT, stmt, "dpi_prepare")) return 1;
+    for (size_t i = 0; i < frame->count; i++) {
+        const replay_param *p = &frame->params[i];
+        int binary = p->kind == 'B';
+        lengths[i] = p->kind == 'N' ? DSQL_NULL_DATA : (slength)p->length;
+        rc = fn_bind_param(stmt, (udint2)(i + 1), DSQL_PARAM_INPUT,
+            binary ? DSQL_C_BINARY : DSQL_C_NCHAR, binary ? DSQL_VARBINARY : DSQL_VARCHAR,
+            p->length ? p->length : 1, 0, p->data, p->length, &lengths[i]);
+        if (failed(rc, DSQL_HANDLE_STMT, stmt, "dpi_bind_param")) return 1;
+    }
+    return 0;
+}
+
+static int run_statement(dhstmt stmt, const replay_frame *frame, slength *lengths) {
+    if (frame->count && (!lengths || prepare(stmt, frame, lengths))) return 1;
+    DPIRETURN rc = frame->count ? fn_exec(stmt) : fn_exec_direct(stmt, (sdbyte *)frame->sql);
+    return rc != DSQL_NO_DATA && failed(rc, DSQL_HANDLE_STMT, stmt,
+                                        frame->count ? "dpi_exec" : "dpi_exec_direct");
+}
+
+int replay_execute(replay_session *session, const replay_frame *frame) {
     dhstmt stmt;
-    if (failed(fn_alloc_stmt(connection, &stmt), DSQL_HANDLE_DBC, connection, "dpi_alloc_stmt")) return 1;
-    slength *lengths = count ? calloc(count, sizeof(*lengths)) : NULL;
-    DPIRETURN rc = 0;
-    int error = 0;
-    if (count) {
-        error = !lengths || failed(fn_prepare(stmt, (sdbyte *)sql), DSQL_HANDLE_STMT, stmt, "dpi_prepare");
-        for (size_t i = 0; !error && i < count; i++) {
-            const replay_param *p = &params[i];
-            int binary = p->kind == 'B';
-            lengths[i] = p->kind == 'N' ? DSQL_NULL_DATA : (slength)p->length;
-            error = failed(fn_bind_param(stmt, (udint2)(i+1), DSQL_PARAM_INPUT,
-                binary ? DSQL_C_BINARY : DSQL_C_NCHAR, binary ? DSQL_VARBINARY : DSQL_VARCHAR,
-                p->length ? p->length : 1, 0, p->data ? p->data : "", p->length, &lengths[i]),
-                DSQL_HANDLE_STMT, stmt, "dpi_bind_param");
-        }
-        if (!error) rc = fn_exec(stmt);
-    } else rc = fn_exec_direct(stmt, (sdbyte *)sql);
-    if (!error && rc != DSQL_NO_DATA) error = failed(rc, DSQL_HANDLE_STMT, stmt, count ? "dpi_exec" : "dpi_exec_direct");
-    if (!DSQL_SUCCEEDED(fn_free_stmt(stmt))) error = 1;
+    if (failed(fn_alloc_stmt(session->connection, &stmt),
+               DSQL_HANDLE_DBC, session->connection, "dpi_alloc_stmt")) return 1;
+    /* Bound indicator pointers stay valid until the statement is released. */
+    slength *lengths = frame->count ? calloc(frame->count, sizeof(*lengths)) : NULL;
+    int error = run_statement(stmt, frame, lengths);
+    DPIRETURN rc = fn_free_stmt(stmt);
     free(lengths);
-    return error;
+    return error || !DSQL_SUCCEEDED(rc);
+}
+
+static int run_connected(replay_session *session, const char *path) {
+    char version[128] = "";
+#ifdef DSQL_ATTR_CLIENT_VERSION
+    if (fn_get_con_attr) {
+        sdint4 length = 0;
+        DPIRETURN rc = fn_get_con_attr(session->connection, DSQL_ATTR_CLIENT_VERSION,
+                                       version, sizeof(version) - 1, &length);
+        if (!DSQL_SUCCEEDED(rc)) version[0] = 0;
+    }
+#endif
+    printf("READY %s %s\n", path, version);
+    int result = replay_stream(session);
+    if (failed(fn_logout(session->connection), DSQL_HANDLE_DBC, session->connection, "dpi_logout"))
+        result = 1;
+    return result;
+}
+
+static int run(const char *path, sdbyte *server, sdbyte *user, sdbyte *password) {
+    dhenv env = NULL;
+    replay_session session = {0};
+    int result = 1;
+    DPIRETURN rc;
+    if (failed(fn_alloc_env(&env), DSQL_HANDLE_ENV, NULL, "dpi_alloc_env")) return 1;
+    if (failed(fn_alloc_con(env, &session.connection), DSQL_HANDLE_ENV, env, "dpi_alloc_con")) goto free_env;
+    /* SQL and character parameters in the replay protocol are always UTF-8. */
+    if (failed(fn_set_con_attr(session.connection, DSQL_ATTR_LOCAL_CODE, (dpointer)PG_UTF8, 0),
+               DSQL_HANDLE_DBC, session.connection, "dpi_set_con_attr LOCAL_CODE")) goto free_con;
+    if (failed(fn_login(session.connection, server, user, password),
+               DSQL_HANDLE_DBC, session.connection, "dpi_login")) goto free_con;
+    result = run_connected(&session, path);
+free_con:
+    rc = fn_free_con(session.connection);
+    if (!DSQL_SUCCEEDED(rc)) result = 1;
+free_env:
+    rc = fn_free_env(env);
+    if (!DSQL_SUCCEEDED(rc)) result = 1;
+    return result;
 }
 
 int main(void) {
@@ -83,32 +133,12 @@ int main(void) {
     sdbyte *server = (sdbyte *)getenv("PLAYBACK_CONNECTION");
     sdbyte *user = (sdbyte *)getenv("PLAYBACK_USER");
     sdbyte *password = (sdbyte *)getenv("PLAYBACK_PASSWORD");
-    if (!path || !server || !user || !password || load_library(path)) return 1;
-    dhenv env = NULL;
-    int result = 1;
-    if (failed(fn_alloc_env(&env), DSQL_HANDLE_ENV, NULL, "dpi_alloc_env")) return 1;
-    if (failed(fn_alloc_con(env, &connection), DSQL_HANDLE_ENV, env, "dpi_alloc_con")) goto free_env;
-    /* SQL and character parameters in the replay protocol are always UTF-8. */
-    if (failed(fn_set_con_attr(connection, DSQL_ATTR_LOCAL_CODE, (dpointer)PG_UTF8, 0),
-               DSQL_HANDLE_DBC, connection, "dpi_set_con_attr LOCAL_CODE")) goto free_con;
-    if (failed(fn_login(connection, server, user, password), DSQL_HANDLE_DBC, connection, "dpi_login")) goto free_con;
-    char version[128] = "";
-#ifdef DSQL_ATTR_CLIENT_VERSION
-    sdint4 length = 0;
-    if (fn_get_con_attr && !DSQL_SUCCEEDED(fn_get_con_attr(connection, DSQL_ATTR_CLIENT_VERSION, version, sizeof(version)-1, &length)))
-        version[0] = 0;
-#endif
-    printf("READY %s %s\n", path, version);
-    result = replay_stream(execute, set_auto);
-    if (failed(fn_logout(connection), DSQL_HANDLE_DBC, connection, "dpi_logout")) result = 1;
-free_con:
-    if (!DSQL_SUCCEEDED(fn_free_con(connection))) result = 1;
-free_env:
-    if (!DSQL_SUCCEEDED(fn_free_env(env))) result = 1;
+    if (!path || !server || !user || !password) return 1;
+    int result = load_library(path) || run(path, server, user, password);
 #ifdef _WIN32
-    FreeLibrary(library);
+    if (library) FreeLibrary(library);
 #else
-    dlclose(library);
+    if (library) dlclose(library);
 #endif
     return result;
 }

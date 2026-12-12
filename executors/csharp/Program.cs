@@ -10,27 +10,54 @@ using var connection = (DbConnection)Activator.CreateInstance(type)!;
 connection.ConnectionString = Environment.GetEnvironmentVariable("PLAYBACK_CONNECTION")!;
 connection.Open();
 Console.WriteLine($"READY {assembly.GetName().Name} {assembly.GetName().Version} {assembly.Location}");
-DbTransaction? transaction = null;
-bool manual = false;
-try {
-    while (Console.ReadLine() is string line)
+using var session = new ReplaySession(connection);
+while (Console.ReadLine() is string line)
+{
+    session.Execute(line);
+    Console.WriteLine("OK");
+}
+
+sealed class ReplaySession(DbConnection connection) : IDisposable
+{
+    private DbTransaction? transaction;
+    private bool manual;
+
+    public void Execute(string line)
     {
         char mode = line.Length > 1 && line[1] == ':' ? line[0] : '\0';
         if (mode != '\0') line = line[2..];
-        if (mode == 'M') manual = true;
-        if (manual && (mode == 'R' || mode == 'C' || mode == 'A')) {
-            if (mode == 'R') transaction?.Rollback();
-            else transaction?.Commit();
-            transaction?.Dispose();
-            transaction = null;
-            if (mode != 'A') { Console.WriteLine("OK"); continue; }
-            manual = false;
-        }
-        if (manual) transaction ??= connection.BeginTransaction();
+
+        // Validate the complete frame before a mode change can commit prior work.
         using var command = connection.CreateCommand();
+        Bind(command, line);
+        if (HandleMode(mode)) return;
+        if (manual) transaction ??= connection.BeginTransaction();
         command.Transaction = transaction;
+        command.ExecuteNonQuery();
+    }
+
+    // Return true when the transaction API consumed the entire request.
+    private bool HandleMode(char mode)
+    {
+        if (mode == 'M') manual = true;
+        if (!manual || mode is not ('R' or 'C' or 'A')) return false;
+
+        if (mode == 'R') transaction?.Rollback();
+        else transaction?.Commit();
+        transaction?.Dispose();
+        transaction = null;
+        // After COMMIT or ROLLBACK the next unprefixed request is still manual.
+        if (mode != 'A') return true;
+        manual = false;
+        return false;
+    }
+
+    private static void Bind(DbCommand command, string line)
+    {
         var fields = line.Split('\t');
         command.CommandText = Encoding.UTF8.GetString(Convert.FromHexString(fields[0]));
+        if (command.CommandText.Length == 0 || command.CommandText.Contains('\0'))
+            throw new InvalidDataException("invalid SQL frame");
         for (int i = 1; i < fields.Length; i++)
         {
             var field = fields[i];
@@ -45,11 +72,10 @@ try {
             };
             command.Parameters.Add(parameter);
         }
-        command.ExecuteNonQuery();
-        Console.WriteLine("OK");
     }
 
-} finally { transaction?.Dispose(); }
+    public void Dispose() => transaction?.Dispose();
+}
 
 sealed class ProviderContext(string path) : AssemblyLoadContext
 {

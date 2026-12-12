@@ -1,4 +1,4 @@
-use super::{fixture, invoke, replay, set_options};
+use super::{fixture, invoke, observed_values, read_events, replace_config, replay, set_options};
 use std::{fs, process::Command};
 
 #[test]
@@ -7,14 +7,7 @@ fn offline_check_validates_batches_order_and_session_mode() {
         "create table events as select 's' sess_id,'stmt' statement,'tx' trx_id,* from (values (1,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,2)}'),(2,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,3)}'),(3,'select ?')) e(seq,sql)",
     );
     let path = dir.path();
-    let file = path.join("run.toml");
-    fs::write(
-        &file,
-        fs::read_to_string(&file)
-            .unwrap()
-            .replace("[executor]", "[executor]\ndriver_path='absent'"),
-    )
-    .unwrap();
+    replace_config(path, "[executor]", "[executor]\ndriver_path='absent'");
     let check = || invoke(path, &["--check"]);
     let out = check();
     assert!(out.status.success(), "{:?}", out.stderr);
@@ -67,21 +60,10 @@ fn omitted_lobs_preserve_type_and_audit_every_dependent_batch_group() {
     let verify = Command::new(if cfg!(windows) {"python"} else {"python3"}).args(["-c",
         "import sqlite3,sys; rows=sqlite3.connect(sys.argv[1]).execute('select * from verified order by rowid').fetchall(); assert rows==[('blob',0,'',1,\"inner IN (''a'') and 'b'\"),('blob',0,'',1,'ok')],rows"]).arg(path.join("out.db")).status().unwrap();
     assert!(verify.success());
-    let config = path.join("run.toml");
-    fs::write(
-        &config,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("[source]", "[source]\nomitted_lob='error'"),
-    )
-    .unwrap();
+    replace_config(path, "[source]", "[source]\nomitted_lob='error'");
     let checked = invoke(path, &["--check", "--report", "strict.jsonl"]);
     assert!(!checked.status.success());
-    let events: Vec<serde_json::Value> = fs::read_to_string(path.join("strict.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
+    let events = read_events(&path.join("strict.jsonl"));
     assert_eq!(
         events[0]["omitted_lobs"],
         serde_json::json!([[0, "BLOB"], [1, "CLOB"]])
@@ -99,21 +81,10 @@ fn regression_null_file_column_is_a_row_error() {
         "create table events as select * from (values
         (1,NULL,'select 1'), (2,'valid','select 2')) e(seq,src,sql)",
     );
-    let config = dir.path().join("run.toml");
-    fs::write(
-        &config,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("[source]", "[source]\nfile_column='src'"),
-    )
-    .unwrap();
+    replace_config(dir.path(), "[source]", "[source]\nfile_column='src'");
     let out = invoke(dir.path(), &["--check", "--report", "check.jsonl"]);
     assert!(!out.status.success());
-    let report = fs::read_to_string(dir.path().join("check.jsonl")).unwrap();
-    let events: Vec<serde_json::Value> = report
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = read_events(&dir.path().join("check.jsonl"));
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["status"], "input_error");
     assert_eq!(events[0]["reason"], "NULL source.file_column");
@@ -248,4 +219,49 @@ fn a_nonfinite_order_key_keeps_its_row_number_and_other_rows() {
     assert_eq!(events[0]["location"]["input_row"], 2);
     assert_eq!(events[0]["reason"], "invalid JSON sort key");
     assert_eq!(events[1]["valid_records"], 1);
+}
+
+#[test]
+fn check_and_replay_share_row_validation_and_group_counts() {
+    let dir = fixture(
+        "create table events as select 's' sess_id, 'stmt' statement, 0 trx_id, * from (values
+        (1,'create table observed(v int)'),
+        (2,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,4)}'),
+        (3,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,4)}'),
+        (4,'insert into observed values(?)'),
+        (5,'select ' || chr(0) || '1'),
+        (6,'insert into observed values(7)')) r(seq,sql)",
+    );
+    let p = dir.path();
+    let check = invoke(p, &["--check", "--report", "audit"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert!(!p.join("out.db").exists());
+    let audit = read_events(&p.join("audit"));
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0]["reason"], "SQL contains a NUL byte");
+    assert_eq!(audit[0]["location"]["input_row"], 5);
+    assert_eq!(
+        audit[1],
+        serde_json::json!({
+            "status": "check_finished", "valid_records": 3, "valid_executions": 4,
+            "input_errors": 1, "empty_lob_values": 0
+        })
+    );
+
+    let result = invoke(p, &["--report", "journal"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(observed_values(p), "[4, 4]");
+    let journal = read_events(&p.join("journal"));
+    assert_eq!(journal.len(), 8);
+    assert_eq!(journal[6]["status"], "acknowledged");
+    assert_eq!(journal[6]["record"], 2);
+    assert_eq!(journal[6]["group"], 2);
+    assert_eq!(journal[6]["groups"], 2);
+    assert_eq!(journal[7]["status"], "incomplete");
+    assert!(
+        journal[7]["error"]
+            .as_str()
+            .unwrap()
+            .contains("input row 5, 2 acknowledged")
+    );
 }
