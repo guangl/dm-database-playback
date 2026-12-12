@@ -4,7 +4,10 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 import sys
+
+BEGIN = re.compile(r"(?:\s|;|--[^\r\n]*(?:[\r\n]|$)|/\*.*?\*/)*BEGIN\b", re.I | re.S)
 
 
 def load_driver():
@@ -16,7 +19,9 @@ def load_driver():
     source = Path(module.__file__).resolve()
     if driver and not source.is_relative_to(Path(driver).resolve()):
         raise ImportError(f"{name} resolved outside configured directory: {source}")
-    return module, f"{name} {source} {getattr(module, '__version__', '')}"
+    sqlite = sys.modules.get("sqlite3")
+    version = sqlite.sqlite_version if module is sqlite else getattr(module, "__version__", "")
+    return module, f"{name} {source} {version}"
 
 
 def parameter(field):
@@ -30,18 +35,6 @@ def parameter(field):
     raise ValueError("invalid parameter frame")
 
 
-def set_auto_commit(conn, auto, modern_sqlite):
-    if hasattr(conn, "autoCommit"):
-        conn.autoCommit = auto
-    elif hasattr(conn, "isolation_level") and not modern_sqlite:
-        # sqlite3 legacy transaction control, including Python < 3.12.
-        conn.isolation_level = None if auto else ""
-    elif hasattr(conn, "autocommit"):
-        conn.autocommit = auto
-    else:
-        raise TypeError("driver has no auto-commit property")
-
-
 def decode(line):
     mode = None
     if line[1:2] == ":":
@@ -53,18 +46,7 @@ def decode(line):
     return mode, sql, tuple(map(parameter, fields))
 
 
-def execute(conn, line, modern_sqlite):
-    mode, sql, params = decode(line)
-    if mode in ("A", "M"):
-        set_auto_commit(conn, mode == "A", modern_sqlite)
-    elif mode in ("C", "R") and modern_sqlite and conn.autocommit is False:
-        # In PEP 249 mode sqlite3 opens the next transaction after completion.
-        if mode == "C":
-            conn.commit()
-        else:
-            conn.rollback()
-        return
-
+def execute(conn, sql, params=()):
     with closing(conn.cursor()) as cursor:
         if params:
             cursor.execute(sql, params)
@@ -72,19 +54,57 @@ def execute(conn, line, modern_sqlite):
             cursor.execute(sql)
 
 
+class Session:
+    def __init__(self, conn):
+        self.conn = conn
+        self.manual = False
+        sqlite = sys.modules.get("sqlite3")
+        self.is_sqlite = sqlite is not None and isinstance(conn, sqlite.Connection)
+        self.legacy_sqlite = self.is_sqlite and getattr(conn, "autocommit", -1) == -1
+
+    def set_auto_commit(self, auto):
+        conn = self.conn
+        if hasattr(conn, "autoCommit"):
+            conn.autoCommit = auto
+        elif self.legacy_sqlite:
+            conn.isolation_level = None if auto else ""
+        elif hasattr(conn, "autocommit"):
+            conn.autocommit = auto
+        elif hasattr(conn, "isolation_level"):
+            conn.isolation_level = None if auto else ""
+        else:
+            raise TypeError("driver has no auto-commit property")
+
+    def dispatch(self, line):
+        mode, sql, params = decode(line)
+        conn = self.conn
+        if mode in ("A", "M"):
+            self.manual = mode == "M"
+            self.set_auto_commit(not self.manual)
+        if self.is_sqlite and mode in ("C", "R"):
+            # sqlite3 autocommit=True ignores commit()/rollback() on explicit BEGIN.
+            if getattr(conn, "autocommit", None) is True and conn.in_transaction:
+                execute(conn, "COMMIT" if mode == "C" else "ROLLBACK")
+            elif mode == "C":
+                conn.commit()
+            else:
+                conn.rollback()
+            return
+
+        # Legacy sqlite3 only starts implicit transactions for simple DML.
+        if self.legacy_sqlite and self.manual and not conn.in_transaction and not BEGIN.match(sql):
+            execute(conn, "BEGIN")
+        execute(conn, sql, params)
+
+
 def main():
     target = os.environ["PLAYBACK_CONNECTION"]
     module, identity = load_driver()
     with closing(module.connect(**json.loads(target))) as conn:
-        sqlite = sys.modules.get("sqlite3")
-        modern_sqlite = (
-            sqlite is not None
-            and isinstance(conn, sqlite.Connection)
-            and getattr(conn, "autocommit", -1) != -1
-        )
+        session = Session(conn)
         print("READY", identity, flush=True)
         for line in sys.stdin:
-            execute(conn, line, modern_sqlite)
+            session.dispatch(line)
             print("OK", flush=True)
 
 

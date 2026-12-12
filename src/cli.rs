@@ -15,6 +15,7 @@ use std::{
 #[derive(Parser)]
 #[command(
     name = "playback",
+    bin_name = "playback",
     version,
     about = "Replay DuckDB SQL records against Dameng"
 )]

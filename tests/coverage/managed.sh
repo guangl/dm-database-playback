@@ -67,6 +67,8 @@ nodejs)
     echo '{"type":"module","main":"index.js"}' > "$package/package.json"
     echo 'export default (await import("./driver.cjs")).default;' > "$package/index.js"
     PLAYBACK_DRIVER="$out" "${protocol[@]}" node executors/nodejs/worker.mjs
+    echo "export {default} from './node_modules/dmdb/driver.cjs';" > "$out/driver.mjs"
+    PLAYBACK_DRIVER="$out/driver.mjs" "${protocol[@]}" node executors/nodejs/worker.mjs
     npx --yes c8@10.1.3 report --reports-dir "$out/node-report" --temp-directory "$NODE_V8_COVERAGE" --all --include='executors/nodejs/**' --check-coverage --lines 95
     ;;
 jdbc)

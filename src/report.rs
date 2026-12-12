@@ -36,7 +36,7 @@ impl Report {
             json!({
                 "status": "input_error",
                 "location": location,
-                "reason": error.root_cause().to_string(),
+                "reason": error.to_string(),
                 "omitted_lobs": error.downcast_ref::<OmittedValues>().map(|e| &e.0),
                 "unavailable_groups": error.downcast_ref::<UnavailableGroups>().map(|e| &e.0),
             })
@@ -107,7 +107,7 @@ impl Dispatch<'_> {
             json!({
                 "status": status,
                 "location": self.location,
-                "source_auto_commit": self.location.key.auto_commit(),
+                "source_auto_commit": self.location.auto_commit(),
                 "record": self.record,
                 "group": self.group,
                 "groups": self.groups,

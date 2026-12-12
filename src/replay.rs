@@ -39,18 +39,18 @@ async fn replay(config: &Config, report: &mut Report) -> Result<Counts> {
     let mut counts = Counts::default();
     while let Some(row) = input.next().await.with_context(|| {
         format!(
-            "reading input after {} acknowledged records",
+            "input stopped after {} acknowledged records",
             counts.records
         )
     })? {
         let (location, execution) = row.require(counts.records, "acknowledged")?;
         let session = sessions
-            .get(&location.key.session)
+            .get(&location.session)
             .await
             .with_context(|| format!("opening session at {}", json!(location)))?;
-        let prefix = session.mode_prefix(&execution, location.key.auto_commit());
+        let prefix = session.prefix(execution.control(), location.auto_commit());
         let record = counts.records + 1;
-        let groups = execution.group_count();
+        let groups = execution.count();
         for (index, frame) in execution.frames(interface).enumerate() {
             let group = index + 1;
             let event = report.dispatch(&location, record, group, groups)?;

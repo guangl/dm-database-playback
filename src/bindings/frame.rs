@@ -1,17 +1,11 @@
 //! Encode one validated group at a time for the executor protocol.
 use super::{
-    Group,
+    Execution,
     params::{Parameter, Value},
-    sql::{self, Marker},
+    sql::Template,
 };
 use crate::config::Interface;
 use std::fmt::Write;
-
-pub struct Execution {
-    pub(super) sql: String,
-    pub(super) markers: Vec<Marker>,
-    pub(super) groups: Vec<Group>,
-}
 
 fn append_hex(out: &mut String, text: &str) {
     const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
@@ -37,15 +31,7 @@ fn append_value(frame: &mut String, value: &Value) {
     }
 }
 
-impl Execution {
-    pub fn mode_prefix(&self, auto_commit: Option<bool>, inferred: bool) -> &'static str {
-        sql::mode_prefix(&self.sql, auto_commit, inferred)
-    }
-
-    pub fn group_count(&self) -> usize {
-        self.groups.len()
-    }
-
+impl Template {
     fn query(&self, interface: Interface, params: &[Parameter]) -> String {
         let mut query = String::with_capacity(self.sql.len());
         let mut start = 0;
@@ -68,15 +54,19 @@ impl Execution {
         query.push_str(&self.sql[start..]);
         query
     }
+}
 
+impl Execution {
     pub fn frames(&self, interface: Interface) -> impl ExactSizeIterator<Item = String> + '_ {
-        self.groups.iter().map(move |params| {
+        let template = &self.template;
+        (0..self.count()).map(move |index| {
             let mut frame = String::new();
-            if self.markers.is_empty() {
-                append_hex(&mut frame, &self.sql);
+            if template.markers.is_empty() {
+                append_hex(&mut frame, &template.sql);
             } else {
-                append_hex(&mut frame, &self.query(interface, params));
-                for marker in &self.markers {
+                let params = &self.groups[index];
+                append_hex(&mut frame, &template.query(interface, params));
+                for marker in &template.markers {
                     append_value(&mut frame, &params[marker.index].value);
                 }
             }

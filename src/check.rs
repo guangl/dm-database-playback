@@ -21,13 +21,13 @@ struct Summary {
 
 impl Summary {
     fn observe(&mut self, location: Location, groups: usize) {
-        match location.key.auto_commit() {
+        match location.auto_commit() {
             Some(true) => self.automatic += 1,
             Some(false) => self.manual += 1,
             None => self.unspecified += 1,
         }
-        if location.key.session.identified() {
-            self.sessions.insert(location.key.session);
+        if location.session.identified() {
+            self.sessions.insert(location.session);
         } else {
             self.unidentified += 1;
         }
@@ -61,7 +61,7 @@ pub async fn run(config: &Config, path: Option<&Path>) -> Result<()> {
         let (location, execution) = row
             .require(summary.valid.records, "checked")
             .with_context(|| summary.stopped())?;
-        summary.observe(location, execution.group_count());
+        summary.observe(location, execution.count());
     }
     let empty_lobs = input.empty_lob_values();
     report.check_finished(&summary.valid, summary.errors, empty_lobs)?;

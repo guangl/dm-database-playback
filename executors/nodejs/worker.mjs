@@ -1,7 +1,7 @@
 import {createRequire} from 'node:module';
 import {createInterface} from 'node:readline';
 import {realpathSync, statSync} from 'node:fs';
-import {join, relative, isAbsolute} from 'node:path';
+import {join, relative, isAbsolute, sep} from 'node:path';
 import {pathToFileURL} from 'node:url';
 
 async function loadDriver() {
@@ -11,22 +11,23 @@ async function loadDriver() {
     const file = statSync(root).isFile();
     const entry = file ? root : realpathSync(requireDriver.resolve(name));
     const rel = relative(root, entry);
-    if (rel.startsWith('..') || isAbsolute(rel)) {
+    if (rel.split(sep)[0] === '..' || isAbsolute(rel)) {
         throw new Error('driver resolved outside configured directory');
     }
 
+    let loaded;
     if (!file && !entry.endsWith('.mjs')) {
         try {
-            const driver = requireDriver(name);
-            // A CommonJS driver can have its own unrelated 'default' property.
-            if (typeof driver.getConnection === 'function') return {driver, name, entry};
+            loaded = requireDriver(name);
         } catch (error) {
             // A .js package can be ES modules and use top-level await.
             if (!['ERR_REQUIRE_ESM', 'ERR_REQUIRE_ASYNC_MODULE'].includes(error.code)) throw error;
         }
     }
-    const loaded = await import(pathToFileURL(entry).href);
-    return {driver: loaded.default ?? loaded, name, entry};
+    loaded ??= await import(pathToFileURL(entry).href);
+    // A CommonJS driver can have its own unrelated 'default' property.
+    const driver = typeof loaded.getConnection === 'function' ? loaded : loaded.default;
+    return {driver, name, entry};
 }
 
 function decodeHex(text) {

@@ -34,17 +34,19 @@ fn next_marker(sql: &str, cursor: &mut usize) -> Result<Option<(Range<usize>, Op
         let rest = &bytes[start..];
         match rest[0] {
             b'q' | b'Q' if rest.get(1) == Some(&b'\'') && rest.len() >= 4 => {
-                let end = match rest[2] {
-                    b'[' => b']',
-                    b'(' => b')',
-                    b'{' => b'}',
-                    b'<' => b'>',
+                let quoted = &sql[start + 2..];
+                let delimiter = quoted.chars().next().unwrap();
+                let end = match delimiter {
+                    '[' => ']',
+                    '(' => ')',
+                    '{' => '}',
+                    '<' => '>',
                     other => other,
                 };
-                *cursor += rest[3..]
-                    .windows(2)
-                    .position(|p| p == [end, b'\''])
-                    .map_or(rest.len(), |n| n + 5);
+                let body = &quoted[delimiter.len_utf8()..];
+                *cursor = body
+                    .split_once(&format!("{end}'"))
+                    .map_or(bytes.len(), |(_, tail)| bytes.len() - tail.len());
             }
             q @ (b'\'' | b'"') => *cursor += quoted_end(&sql[start..], q).unwrap_or(rest.len()),
             b'-' | b'/' if rest.starts_with(b"--") || rest.starts_with(b"/*") => {
@@ -70,7 +72,7 @@ fn next_marker(sql: &str, cursor: &mut usize) -> Result<Option<(Range<usize>, Op
 
 /// Numbered slots may be repeated or out of order. The highest ordinal
 /// determines the required parameter count, not the number of occurrences.
-pub(super) fn markers(sql: &str) -> Result<(Vec<Marker>, usize)> {
+fn markers(sql: &str) -> Result<(Vec<Marker>, usize)> {
     let mut cursor = 0;
     let mut markers = Vec::new();
     let mut numbered = None;
@@ -98,42 +100,80 @@ fn skip_trivia(mut sql: &str) -> &str {
     sql
 }
 
-pub(super) fn mode_prefix(sql: &str, auto_commit: Option<bool>, inferred: bool) -> &'static str {
-    if auto_commit.is_none() && !inferred {
-        return "";
-    }
-    // ROLLBACK can itself be logged with trx_id=0. Preserve the old
-    // transaction until the rollback completes, including ROLLBACK TO.
-    let mut sql = skip_trivia(sql);
+fn skip_separators(mut sql: &str) -> &str {
+    sql = skip_trivia(sql);
     while let Some(rest) = sql.strip_prefix(';') {
         sql = skip_trivia(rest);
     }
-    let (verb, rest) = sql.split_at(
-        sql.find(|c: char| !c.is_ascii_alphabetic())
-            .unwrap_or(sql.len()),
-    );
-    if verb.eq_ignore_ascii_case("commit") || verb.eq_ignore_ascii_case("rollback") {
-        let mut tail = skip_trivia(rest);
-        if tail
-            .get(..4)
-            .is_some_and(|word| word.eq_ignore_ascii_case("work"))
-        {
-            tail = skip_trivia(&tail[4..]);
+    sql
+}
+
+fn keyword(sql: &str) -> (&str, &str) {
+    let end = sql
+        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '$' | '#')))
+        .unwrap_or(sql.len());
+    sql.split_at(end)
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Control {
+    Statement,
+    Commit,
+    Rollback,
+    Savepoint,
+    Preserve,
+}
+
+impl Control {
+    fn classify(sql: &str) -> Self {
+        let (verb, rest) = keyword(skip_separators(sql));
+        if verb.eq_ignore_ascii_case("savepoint") {
+            return Self::Savepoint;
         }
-        tail = skip_trivia(tail.strip_prefix(';').unwrap_or(tail));
-        if !tail.is_empty() {
-            return "";
+        if verb.eq_ignore_ascii_case("release") {
+            return Self::Preserve;
         }
-        return if verb.eq_ignore_ascii_case("commit") {
-            "C:"
+        let control = if verb.eq_ignore_ascii_case("commit") {
+            Self::Commit
+        } else if verb.eq_ignore_ascii_case("rollback") {
+            Self::Rollback
         } else {
-            "R:"
+            return Self::Statement;
         };
+        let tail = skip_trivia(rest);
+        let (word, rest) = keyword(tail);
+        let tail = if word.eq_ignore_ascii_case("work") {
+            rest
+        } else {
+            tail
+        };
+        if skip_separators(tail).is_empty() {
+            control
+        } else {
+            // ROLLBACK TO and other extended forms must reach the driver intact.
+            Self::Preserve
+        }
     }
-    match auto_commit {
-        Some(true) => "A:",
-        Some(false) => "M:",
-        None => "",
+}
+
+pub(super) struct Template {
+    pub sql: String,
+    pub markers: Vec<Marker>,
+    pub required: usize,
+    pub control: Control,
+}
+
+impl Template {
+    pub fn parse(sql: String) -> Result<Self> {
+        // NUL is legal in bound binary data but cannot cross a C SQL API.
+        ensure!(!sql.contains('\0'), "SQL contains a NUL byte");
+        let (markers, required) = markers(&sql)?;
+        Ok(Self {
+            control: Control::classify(&sql),
+            sql,
+            markers,
+            required,
+        })
     }
 }
 
@@ -142,7 +182,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ignores_quotes_and_comments() {
+    fn transaction_controls_require_complete_keywords() {
+        for (sql, expected) in [
+            (
+                "; -- trace\r; /* c */ RollBack WORK ; ; -- ok",
+                Control::Rollback,
+            ),
+            ("COMMIT /* end */ work;", Control::Commit),
+            ("ROLLBACK WORK TO SAVEPOINT x", Control::Preserve),
+            ("ROLLBACK; SELECT 1", Control::Preserve),
+            ("commit_foo", Control::Statement),
+            ("rollback2", Control::Statement),
+            ("SAVEPOINT foo", Control::Savepoint),
+            ("release savepoint foo", Control::Preserve),
+        ] {
+            assert_eq!(Control::classify(sql), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn ignores_markers_in_comments_and_quoted_text() {
+        let sql = "select q'界? :2界', q'[it''s a ? :1]', \"?\", ':8' /* :3 */ -- ?\r, :1, :1";
+        let template = Template::parse(sql.into()).unwrap();
+        assert_eq!(template.required, 1);
+        assert_eq!(template.markers.len(), 2);
+        for sql in ["select :0", "select :1, ?"] {
+            assert!(Template::parse(sql.into()).is_err());
+        }
+    }
+
+    #[test]
+    fn supports_alternate_quote_delimiters_and_line_endings() {
         let sql = r#"select q'[it''s a ? :1]', Q'(? :2)', q'{?}', q'<?>', q'!? !', "?", '?:2' /* ? */ -- ?"#;
         assert!(markers(sql).unwrap().0.is_empty());
         for end in ["\n", "\r", "\r\n"] {
@@ -150,20 +220,8 @@ mod tests {
             let (markers, required) = markers(&query).unwrap();
             assert_eq!(required, 1);
             assert_eq!(&query[markers[0].range.clone()], "?");
-        }
-    }
-
-    #[test]
-    fn transaction_statements_preserve_the_existing_mode() {
-        for end in ["\n", "\r", "\r\n"] {
             let rollback = format!("; -- trace{end}rollback work; -- done");
-            assert_eq!(mode_prefix(&rollback, Some(true), false), "R:");
+            assert_eq!(Control::classify(&rollback), Control::Rollback);
         }
-        assert_eq!(mode_prefix("rollback to sv", Some(true), true), "");
-        assert_eq!(mode_prefix("commit", None, false), "");
-        assert_eq!(mode_prefix("commit /* ok */; ", None, true), "C:");
-        assert_eq!(mode_prefix("select 1", None, true), "");
-        assert_eq!(mode_prefix("select 1", Some(true), false), "A:");
-        assert_eq!(mode_prefix("select 1", Some(false), false), "M:");
     }
 }

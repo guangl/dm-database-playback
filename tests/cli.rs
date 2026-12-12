@@ -109,3 +109,20 @@ fn installed_cli_scaffold() {
             .contains("locate replay configuration")
     );
 }
+
+#[test]
+fn installed_binary_keeps_the_public_command_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let installed = dir
+        .path()
+        .join(format!("plugin-abc{}", std::env::consts::EXE_SUFFIX));
+    let binary = env!("CARGO_BIN_EXE_playback");
+    fs::copy(binary, &installed).unwrap();
+    for arg in ["--help", "--invalid"] {
+        let direct = Command::new(binary).arg(arg).output().unwrap();
+        let plugin = Command::new(&installed).arg(arg).output().unwrap();
+        assert_eq!(direct.status.code(), plugin.status.code());
+        assert_eq!(direct.stdout, plugin.stdout);
+        assert_eq!(direct.stderr, plugin.stderr);
+    }
+}

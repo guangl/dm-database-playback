@@ -4,7 +4,7 @@ mod duckdb;
 use crate::{
     bindings::{Bindings, Execution},
     config::{SessionMode, Source},
-    record::{Location, Record},
+    record::Location,
 };
 use anyhow::{Context, Result, ensure};
 use duckdb::DuckDbRows;
@@ -33,7 +33,6 @@ impl ResolvedRow {
 pub struct Input {
     rows: DuckDbRows,
     bindings: Bindings,
-    input_row: u64,
     require_scope: bool,
     mode: SessionMode,
 }
@@ -43,7 +42,6 @@ impl Input {
         Ok(Self {
             rows: DuckDbRows::open(source)?,
             bindings: Bindings::new(source.omitted_lob),
-            input_row: 0,
             require_scope: source.file_column.is_some(),
             mode,
         })
@@ -53,30 +51,53 @@ impl Input {
         self.bindings.empty_lob_values
     }
 
-    fn resolve(&mut self, record: Record, multiplicity: u64) -> Result<Option<Execution>> {
-        let session = &record.key.session;
+    fn validate(&self, row: &duckdb::Row) -> Result<()> {
+        let session = &row.location.session;
         ensure!(
             !self.require_scope || session.scope.is_some(),
             "NULL source.file_column"
         );
-        ensure!(multiplicity == 1, "duplicate order key");
+        ensure!(row.valid_key, "invalid JSON sort key");
+        ensure!(row.multiplicity == 1, "duplicate order key");
         ensure!(
             self.mode != SessionMode::Source || session.identified(),
             "source session_mode requires sess_id"
         );
-        self.bindings.execution(record, self.input_row)
+        ensure!(row.tag.is_ok(), "tag must be text or NULL");
+        Ok(())
+    }
+
+    fn resolve(
+        &mut self,
+        location: &Location,
+        valid: Result<()>,
+        sql: Option<String>,
+        untagged: bool,
+    ) -> Result<Option<Execution>> {
+        let Some(sql) = sql else {
+            valid?;
+            anyhow::bail!("invalid or null SQL");
+        };
+        if untagged && sql.trim_start().starts_with("PARAMS(") {
+            // A rejected group still occupies its place in the next batch.
+            self.bindings.push(location, valid.map(|_| sql.trim()))?;
+            return Ok(None);
+        }
+        // A rejected execution also ends its batch during a full audit.
+        let execution = self.bindings.bind(location, sql);
+        valid?;
+        execution.map(Some)
     }
 
     pub async fn next(&mut self) -> Result<Option<ResolvedRow>> {
         while let Some(row) = self.rows.next().await? {
-            self.input_row += 1;
-            let location = Location {
-                input_row: self.input_row,
-                sort_key: row.key,
-                key: row.record.key.clone(),
-            };
-            // PARAMS updates the pending batch without yielding an execution.
-            if let Some(execution) = self.resolve(row.record, row.multiplicity).transpose() {
+            let valid = self.validate(&row);
+            let untagged = row.tag.ok().flatten().is_none_or(|tag| tag.is_empty());
+            let location = row.location;
+            if let Some(execution) = self
+                .resolve(&location, valid, row.sql, untagged)
+                .transpose()
+            {
                 return Ok(Some(ResolvedRow {
                     location,
                     execution,
