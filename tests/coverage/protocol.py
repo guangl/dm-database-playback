@@ -52,6 +52,16 @@ def run(command, statements=STATEMENTS, env=None, error=None, raw=None):
         ), lines
 
 
+def invalid_mode_change(command, env=None, error="invalid parameter frame"):
+    # Enabling auto-commit before decoding the invalid field would persist row 1.
+    payload = (
+        "A:" + "create table pending(v int)".encode().hex() + "\n"
+        "M:" + "insert into pending values(1)".encode().hex() + "\n"
+        "A:" + "select ?".encode().hex() + "\tZ\n"
+    )
+    run(command, env=env, raw=payload, error=error)
+
+
 def transactions(command, env=None):
     actions = [
         ("A", "create table mode_values(n int)"),
@@ -70,5 +80,6 @@ def transactions(command, env=None):
 if __name__ == "__main__":
     run(sys.argv[1:])
     transactions(sys.argv[1:])
-    invalid = "select ?".encode().hex() + "\tZ\n"
+    run(sys.argv[1:], raw="A:00\n", error="invalid SQL frame")
+    invalid = "A:" + "select ?".encode().hex() + "\tZ\n"
     run(sys.argv[1:], raw=invalid, error="invalid parameter frame")

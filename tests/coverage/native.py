@@ -1,9 +1,9 @@
-import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 from protocol import transactions, run, STATEMENTS
+from sqlite_transactions import check_invalid_mode_change
 
 
 def check(*cmd):
@@ -51,6 +51,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 error=".missing",
             )
         else:
+            check_invalid_mode_change([worker], "odbc", env)
             env["PLAYBACK_CONNECTION"] = "Driver=SQLite3;Database=:memory:"
             run(
                 [worker],
@@ -62,7 +63,8 @@ with tempfile.TemporaryDirectory() as tmp:
             + "select 2".encode().hex() + "\n")
         run([worker], STATEMENTS + ["select '" + "x" * 5000 + "'"], env)
         run([worker], ["invalid SQL"], env, error="returned")
-        run([worker], env=env, raw="XX\n", error="invalid SQL frame")
+        for frame in ("XX", "A:", "00", "61\t", "61\tN1", "61\tBf", "61" + "\tN" * 65536):
+            run([worker], env=env, raw=frame + "\n", error="invalid SQL frame")
         profile = tmp / f"{mode}.profdata"
         check(
             "llvm-profdata",

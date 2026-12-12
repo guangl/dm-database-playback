@@ -1,6 +1,5 @@
 """Instrument the Go worker and exercise plugin ABI errors in separate processes."""
 
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -52,6 +51,8 @@ with tempfile.TemporaryDirectory() as tmp:
     )
     for suffix, error in [("", "empty parameter"), ("Szz", "hex"), ("Z", "invalid parameter")]:
         run([worker], env=env, raw="73656c656374203f\t" + suffix + "\n", error=error)
+    for sql in ("", "select 1\0select 2"):
+        run([worker], env=env, raw="A:" + sql.encode().hex() + "\n", error="invalid SQL frame")
     transactions([worker], env)
     check_transactions([worker], "go", env)
     # Exercise an actual transition with an open transaction and rollback on failure.
