@@ -22,6 +22,64 @@ def download(url, output, checksum):
         raise ValueError(f"Checksum mismatch for {output.name}")
 
 
+def check_plugin(dm, binary, root):
+    """Compare direct and installed playback outside the checkout with a local SQLite target."""
+    binary = binary.resolve()
+    subprocess.run([*dm, "install", binary], check=True)
+    subprocess.run([*dm, "show", "@guangl/playback"], check=True)
+    subprocess.run([*dm, "playback", "--init", root / "example.toml"], check=True)
+    subprocess.run([*dm, "playback", "--list-interfaces"], check=True)
+
+    config = root / "replay.toml"
+    config.write_text(
+        """[source]
+database = "input.duckdb"
+table = "events"
+order_by = ["seq"]
+[executor]
+interface = "python"
+module = "sqlite3"
+[target]
+connection_env = "PLAYBACK_TEST_TARGET"
+""",
+        encoding="utf-8",
+    )
+    env = {**os.environ, "PLAYBACK_TEST_TARGET": '{"database":":memory:"}'}
+
+    def compare(expected_code, expected_output, *flags):
+        def invoke(*cmd):
+            return subprocess.run(
+                [*cmd, "--config", config.name, *flags],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+
+        direct = invoke(binary)
+        plugin = invoke(*dm, "playback")
+        if direct.returncode != expected_code or plugin.returncode != expected_code:
+            raise AssertionError((direct, plugin))
+        if direct.stdout != plugin.stdout:
+            raise AssertionError((direct, plugin))
+        if expected_output is not None and direct.stdout.strip() != expected_output:
+            raise AssertionError(direct)
+
+    def source(sql):
+        subprocess.run(["duckdb", root / "input.duckdb", "-c", sql], check=True)
+
+    source("""CREATE TABLE events AS SELECT * FROM (VALUES
+        (1,'create table t(v int)'), (2,'insert into t values(7)'),
+        (3,'insert into t values(7)'), (4,'create table counts(n int check(n=2))'),
+        (5,'insert into counts select count(*) from t')) e(seq,sql)""")
+    compare(0, "completed: 5 records")
+    compare(0, None, "--check")
+    source("INSERT INTO events VALUES (6, NULL)")
+    compare(1, "")
+    compare(1, "", "--check")
+
+
 def main(target):
     platform, archive_hash, manager_hash = PLATFORMS[target]
     suffix = ".exe" if os.name == "nt" else ""
@@ -41,10 +99,7 @@ def main(target):
         subprocess.run(["cargo", "test", "--locked", "--release"], check=True)
         dm = [manager, "--home", root / "home"]
         binary = Path("target/release") / ("playback" + suffix)
-        subprocess.run([*dm, "install", binary.resolve()], check=True)
-        subprocess.run([*dm, "show", "@guangl/playback"], check=True)
-        subprocess.run([*dm, "playback", "--init", root / "replay.toml"], check=True)
-        subprocess.run([*dm, "playback", "--list-interfaces"], check=True)
+        check_plugin(dm, binary, root)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,15 @@
 use crate::{
+    check,
     config::{Config, Interface},
     replay,
+    report::Counts,
 };
 use anyhow::{Context, Result};
 use clap::{CommandFactory, Parser, ValueEnum};
 use std::{
     fs::OpenOptions,
     io::{self, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Parser)]
@@ -55,15 +57,14 @@ struct Cli {
     dameng_plugin_info: bool,
 }
 
-pub async fn run() -> Result<()> {
-    let cli = Cli::parse();
+fn init_logging(level: Option<&str>, file: Option<&Path>) -> Result<()> {
     let mut logger = env_logger::Builder::new();
-    if let Some(level) = cli.log_level {
-        logger.parse_filters(&level);
+    if let Some(level) = level {
+        logger.parse_filters(level);
     } else {
         logger.parse_env(env_logger::Env::default().default_filter_or("info"));
     }
-    if let Some(path) = cli.log_file {
+    if let Some(path) = file {
         let log = OpenOptions::new()
             .append(true)
             .create(true)
@@ -72,6 +73,36 @@ pub async fn run() -> Result<()> {
         logger.target(env_logger::Target::Pipe(Box::new(log)));
     }
     logger.init();
+    Ok(())
+}
+
+async fn run_config(file: &Path, check: bool, report: Option<&Path>) -> Result<()> {
+    let config = Config::load(file, check)?;
+    if check {
+        return check::run(&config, report).await;
+    }
+    let Counts {
+        records,
+        executions,
+    } = replay::run(&config, report).await?;
+    if executions == records {
+        println!("completed: {records} records");
+    } else {
+        println!("completed: {records} records ({executions} executions)");
+    }
+    Ok(())
+}
+
+pub async fn run() -> Result<()> {
+    let cli = Cli::parse();
+    if cli.dameng_plugin_info {
+        print!("{}", include_str!("../dm-plugin.toml"));
+        return Ok(());
+    }
+    init_logging(cli.log_level.as_deref(), cli.log_file.as_deref())?;
+    if let Some(file) = cli.config {
+        return run_config(&file, cli.check, cli.report.as_deref()).await;
+    }
     if let Some(shell) = cli.completion {
         clap_complete::generate(shell, &mut Cli::command(), "playback", &mut io::stdout());
     } else if let Some(path) = cli.init {
@@ -81,25 +112,12 @@ pub async fn run() -> Result<()> {
             .open(path)
             .context("create new configuration")?;
         file.write_all(include_bytes!("../replay.example.toml"))?;
-    } else if let Some(file) = cli.config {
-        let config = Config::load(&file, cli.check)?;
-        if cli.check {
-            return replay::check(&config, cli.report.as_deref()).await;
-        }
-        let (count, executions) = replay::run(config, cli.report.as_deref()).await?;
-        if executions == count {
-            println!("completed: {count} records");
-        } else {
-            println!("completed: {count} records ({executions} executions)");
-        }
     } else if cli.list_interfaces {
         let names = Interface::value_variants()
             .iter()
             .map(|interface| interface.to_possible_value().unwrap().get_name().to_owned())
             .collect::<Vec<_>>();
         println!("{}", names.join(" "));
-    } else {
-        print!("{}", include_str!("../dm-plugin.toml"));
     }
     Ok(())
 }

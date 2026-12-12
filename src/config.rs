@@ -94,25 +94,8 @@ impl Config {
             .join(&config.source.database)
             .canonicalize()
             .context("locate source database")?;
-        for path in [
-            &mut config.executor.driver_path,
-            &mut config.executor.runner_path,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if check {
-                continue;
-            }
-            *path = base
-                .join(&*path)
-                .canonicalize()
-                .with_context(|| format!("locate {}", path.display()))?;
-        }
-        if let Some(path) = &mut config.executor.runtime
-            && path.components().count() > 1
-        {
-            *path = base.join(&*path);
+        if !check {
+            config.executor.resolve_paths(base)?;
         }
         ensure!(!config.source.table.is_empty(), "source.table is empty");
         ensure!(
@@ -120,5 +103,28 @@ impl Config {
             "replay.auto_commit requires JDBC; configure other drivers through target settings"
         );
         Ok(config)
+    }
+}
+
+impl Executor {
+    // Offline checks need only the source. For replay, locate external artifacts
+    // before opening an executor, even when the input table is empty.
+    fn resolve_paths(&mut self, base: &Path) -> Result<()> {
+        for path in [&mut self.driver_path, &mut self.runner_path]
+            .into_iter()
+            .flatten()
+        {
+            *path = base
+                .join(&*path)
+                .canonicalize()
+                .with_context(|| format!("locate {}", path.display()))?;
+        }
+        // A bare command uses PATH. Keep the interpreter symlink intact for venvs.
+        if let Some(runtime) = &mut self.runtime
+            && runtime.components().count() > 1
+        {
+            *runtime = base.join(&*runtime);
+        }
+        Ok(())
     }
 }

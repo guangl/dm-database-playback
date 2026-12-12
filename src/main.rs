@@ -1,8 +1,11 @@
 mod bindings;
+mod check;
 mod cli;
 mod config;
 mod executor;
+mod record;
 mod replay;
+mod report;
 mod source;
 
 use std::process::ExitCode;

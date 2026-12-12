@@ -54,28 +54,14 @@ fn empty_source_completes_and_missing_table_fails() {
         String::from_utf8_lossy(&out.stdout).trim(),
         "completed: 0 records"
     );
-    let file = dir.path().join("run.toml");
-    fs::write(
-        &file,
-        fs::read_to_string(&file)
-            .unwrap()
-            .replace("events", "absent"),
-    )
-    .unwrap();
+    replace_config(dir.path(), "events", "absent");
     assert!(String::from_utf8_lossy(&replay(dir.path()).stderr).contains("DuckDB query failed"));
 }
 
 #[test]
 #[cfg(unix)]
 fn protocol_failures_never_report_completion() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = fixture("create table events as select 1 seq, 'select 1' sql");
-    let config = dir.path().join("run.toml");
-    let contents = fs::read_to_string(&config)
-        .unwrap()
-        .replace("module = \"sqlite3\"", "runtime = './worker'");
-    fs::write(config, contents).unwrap();
-    let worker = dir.path().join("worker");
     for (script, expected) in [
         ("echo READY", "invalid driver readiness response"),
         (
@@ -87,8 +73,7 @@ fn protocol_failures_never_report_completion() {
             "finalization failed after 1 records",
         ),
     ] {
-        fs::write(&worker, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+        configure_worker(dir.path(), script);
         let result = replay(dir.path());
         assert!(!result.status.success());
         assert!(result.stdout.is_empty());
@@ -163,14 +148,7 @@ fn missing_file_local_binding_stops_before_executing_the_row() {
         ) r(seq,source_log,sess_id,statement,sql)
     "#,
     );
-    let config = dir.path().join("run.toml");
-    fs::write(
-        &config,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("[source]", "[source]\nfile_column='source_log'"),
-    )
-    .unwrap();
+    replace_config(dir.path(), "[source]", "[source]\nfile_column='source_log'");
     let out = replay(dir.path());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success());
@@ -295,6 +273,32 @@ fn batch_errors_report_the_group_and_stop_at_the_last_acknowledgement() {
     }
 }
 
+fn replace_config(dir: &std::path::Path, from: &str, to: &str) {
+    let file = dir.join("run.toml");
+    let text = fs::read_to_string(&file).unwrap();
+    assert!(text.contains(from));
+    fs::write(file, text.replace(from, to)).unwrap();
+}
+
+#[cfg(unix)]
+fn configure_worker(dir: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let worker = dir.join("worker");
+    if !worker.exists() {
+        replace_config(dir, r#"module = "sqlite3""#, "runtime='./worker'");
+    }
+    fs::write(&worker, format!("#!/bin/sh\n{script}\n")).unwrap();
+    fs::set_permissions(worker, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn read_events(file: &std::path::Path) -> Vec<serde_json::Value> {
+    fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 fn set_options(dir: &std::path::Path, options: &str) {
     let config = dir.join("run.toml");
     fs::write(
@@ -326,14 +330,7 @@ fn offline_check_validates_batches_order_and_session_mode() {
         "create table events as select 's' sess_id,'stmt' statement,'tx' trx_id,* from (values (1,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,2)}'),(2,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,3)}'),(3,'select ?')) e(seq,sql)",
     );
     let path = dir.path();
-    let file = path.join("run.toml");
-    fs::write(
-        &file,
-        fs::read_to_string(&file)
-            .unwrap()
-            .replace("[executor]", "[executor]\ndriver_path='absent'"),
-    )
-    .unwrap();
+    replace_config(path, "[executor]", "[executor]\ndriver_path='absent'");
     let check = || invoke(path, &["--check"]);
     let out = check();
     assert!(out.status.success(), "{:?}", out.stderr);
@@ -370,14 +367,7 @@ fn source_sessions_preserve_transactions_and_journal_location() {
         "create table events as select 'file' src,0 ep,* from (values (1,'A','create table observed(v)'),(2,'A','begin'),(3,'A','insert into observed values(1)'),(4,'B','begin'),(5,'A','rollback'),(6,'B','insert into observed values(2)'),(7,'B','commit')) t(seq,sess_id,sql)",
     );
     let p = dir.path();
-    let config = p.join("run.toml");
-    fs::write(
-        &config,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("[source]", "[source]\nfile_column='src'"),
-    )
-    .unwrap();
+    replace_config(p, "[source]", "[source]\nfile_column='src'");
     set_options(
         p,
         "session_mode='source'\nconnect_timeout_ms=15000\nstatement_timeout_ms=15000",
@@ -390,10 +380,7 @@ fn source_sessions_preserve_transactions_and_journal_location() {
     );
     assert_eq!(observed_values(p), "[2]");
     let log = fs::read_to_string(p.join("journal")).unwrap();
-    let events: Vec<serde_json::Value> = log
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
+    let events = read_events(&p.join("journal"));
     assert_eq!(events.len(), 16);
     assert_eq!(
         events[14]["location"],
@@ -408,7 +395,6 @@ fn source_sessions_preserve_transactions_and_journal_location() {
 #[test]
 #[cfg(unix)]
 fn deadlines_leave_incomplete_journal() {
-    use std::os::unix::fs::PermissionsExt;
     for (script, setting, message) in [
         (
             "exec sleep 10",
@@ -423,16 +409,7 @@ fn deadlines_leave_incomplete_journal() {
     ] {
         let dir = fixture("create table events as select 1 seq, 'select 1' sql");
         let p = dir.path();
-        let file = p.join("run.toml");
-        fs::write(
-            &file,
-            fs::read_to_string(&file)
-                .unwrap()
-                .replace("module = \"sqlite3\"", "runtime='./stall'"),
-        )
-        .unwrap();
-        fs::write(p.join("stall"), format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(p.join("stall"), fs::Permissions::from_mode(0o755)).unwrap();
+        configure_worker(p, script);
         set_options(p, setting);
         let out = invoke(p, &["--report", "journal"]);
         assert!(!out.status.success());
@@ -457,10 +434,8 @@ fn auto_commit_uses_pending_internal_bindings_and_survives_later_rollback() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("ambiguous pending PARAMS"));
     assert_eq!(observed_values(dir.path()), "[7, 8, 10]");
-    let log = fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
-    let modes: Vec<_> = log
-        .lines()
-        .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
+    let modes: Vec<_> = read_events(&dir.path().join("events.jsonl"))
+        .into_iter()
         .filter(|v| v["status"] == "acknowledged")
         .map(|v| v["source_auto_commit"].as_bool().unwrap())
         .collect();
@@ -490,21 +465,10 @@ fn omitted_lobs_preserve_type_and_audit_every_dependent_batch_group() {
     let verify = Command::new(if cfg!(windows) {"python"} else {"python3"}).args(["-c",
         "import sqlite3,sys; rows=sqlite3.connect(sys.argv[1]).execute('select * from verified order by rowid').fetchall(); assert rows==[('blob',0,'',1,\"inner IN (''a'') and 'b'\"),('blob',0,'',1,'ok')],rows"]).arg(path.join("out.db")).status().unwrap();
     assert!(verify.success());
-    let config = path.join("run.toml");
-    fs::write(
-        &config,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("[source]", "[source]\nomitted_lob='error'"),
-    )
-    .unwrap();
+    replace_config(path, "[source]", "[source]\nomitted_lob='error'");
     let checked = invoke(path, &["--check", "--report", "strict.jsonl"]);
     assert!(!checked.status.success());
-    let events: Vec<serde_json::Value> = fs::read_to_string(path.join("strict.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
+    let events = read_events(&path.join("strict.jsonl"));
     assert_eq!(
         events[0]["omitted_lobs"],
         serde_json::json!([[0, "BLOB"], [1, "CLOB"]])
@@ -552,21 +516,10 @@ fn regression_null_file_column_is_a_row_error() {
         "create table events as select * from (values
         (1,NULL,'select 1'), (2,'valid','select 2')) e(seq,src,sql)",
     );
-    let config = dir.path().join("run.toml");
-    fs::write(
-        &config,
-        fs::read_to_string(&config)
-            .unwrap()
-            .replace("[source]", "[source]\nfile_column='src'"),
-    )
-    .unwrap();
+    replace_config(dir.path(), "[source]", "[source]\nfile_column='src'");
     let out = invoke(dir.path(), &["--check", "--report", "check.jsonl"]);
     assert!(!out.status.success());
-    let report = fs::read_to_string(dir.path().join("check.jsonl")).unwrap();
-    let events: Vec<serde_json::Value> = report
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let events = read_events(&dir.path().join("check.jsonl"));
     assert_eq!(events.len(), 2);
     assert_eq!(events[0]["status"], "input_error");
     assert_eq!(events[0]["reason"], "NULL source.file_column");
@@ -578,4 +531,98 @@ fn regression_null_file_column_is_a_row_error() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("NULL source.file_column"));
     assert!(!dir.path().join("out.db").exists());
+}
+
+#[test]
+fn check_and_replay_share_row_validation_and_group_counts() {
+    let dir = fixture(
+        "create table events as select 's' sess_id, 'stmt' statement, 0 trx_id, * from (values
+        (1,'create table observed(v int)'),
+        (2,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,4)}'),
+        (3,'PARAMS(SEQNO, TYPE, DATA)={(0,INT,4)}'),
+        (4,'insert into observed values(?)'),
+        (5,'select ' || chr(0) || '1'),
+        (6,'insert into observed values(7)')) r(seq,sql)",
+    );
+    let p = dir.path();
+    let check = invoke(p, &["--check", "--report", "audit"]);
+    assert_eq!(check.status.code(), Some(1));
+    assert!(!p.join("out.db").exists());
+    let audit = read_events(&p.join("audit"));
+    assert_eq!(audit.len(), 2);
+    assert_eq!(audit[0]["reason"], "SQL contains a NUL byte");
+    assert_eq!(audit[0]["location"]["input_row"], 5);
+    assert_eq!(
+        audit[1],
+        serde_json::json!({
+            "status": "check_finished", "valid_records": 3, "valid_executions": 4,
+            "input_errors": 1, "empty_lob_values": 0
+        })
+    );
+
+    let result = invoke(p, &["--report", "journal"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(observed_values(p), "[4, 4]");
+    let journal = read_events(&p.join("journal"));
+    assert_eq!(journal.len(), 8);
+    assert_eq!(journal[6]["status"], "acknowledged");
+    assert_eq!(journal[6]["record"], 2);
+    assert_eq!(journal[6]["group"], 2);
+    assert_eq!(journal[6]["groups"], 2);
+    assert_eq!(journal[7]["status"], "incomplete");
+    assert!(
+        journal[7]["error"]
+            .as_str()
+            .unwrap()
+            .contains("input row 5, 2 acknowledged")
+    );
+}
+
+#[test]
+fn source_session_includes_file_and_endpoint() {
+    let dir = fixture(
+        "create table events as select 'same' sess_id, * from (values
+        (1,'a',1,'create temp table t(v int check(v=1))'),
+        (2,'b',1,'create temp table t(v int check(v=2))'),
+        (3,'a',2,'create temp table t(v int check(v=3))'),
+        (4,'a',2,'insert into t values(3)'),
+        (5,'a',1,'insert into t values(1)'),
+        (6,'b',1,'insert into t values(2)')) r(seq,src,ep,sql)",
+    );
+    let p = dir.path();
+    replace_config(p, "[source]", "[source]\nfile_column='src'");
+    set_options(p, "session_mode='source'");
+    let checked = invoke(p, &["--check"]);
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("3 identified source sessions"));
+    let result = invoke(p, &["--log-level", "info"]);
+    let log = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{log}");
+    assert_eq!(log.matches("loaded driver:").count(), 3);
+}
+
+#[test]
+#[cfg(unix)]
+fn interrupt_before_acknowledgement_records_incomplete() {
+    let dir = fixture("create table events as select 1 seq, 'select 1' sql");
+    let p = dir.path();
+    // The test worker signals its own controller after receiving the first request.
+    configure_worker(
+        p,
+        "echo 'READY test'; read -r sql; kill -INT \"$PPID\"; cat >/dev/null",
+    );
+    set_options(p, "statement_timeout_ms=10000");
+    let result = invoke(p, &["--report", "journal"]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(result.stdout.is_empty());
+    let journal = read_events(&p.join("journal"));
+    assert_eq!(journal.len(), 3);
+    assert_eq!(journal[0]["status"], "started");
+    assert_eq!(journal[1]["status"], "dispatching");
+    assert_eq!(journal[2]["status"], "incomplete");
+    assert!(
+        journal[2]["error"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted")
+    );
 }

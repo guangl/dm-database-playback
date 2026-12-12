@@ -38,7 +38,7 @@ dm playback --config replay.toml
 
 ## DuckDB 输入与回放语义
 
-`[source]` 需要 `database` 和 `table`（支持 `schema.table`）。SQL 列默认叫 `sql`。普通导入表默认按 DuckDB `rowid` 排序。若需要还原原始执行顺序，配置唯一的排序键，如 `order_by = ["event_time", "sequence_number"]`。视图需提供自己的排序列。每条执行记录独立回放，支持换行、中文和重复记录。空值或空字符串导致回放停止。
+`[source]` 需要 `database` 和 `table`（支持 `schema.table`）。SQL 列默认叫 `sql`。普通导入表默认按 DuckDB `rowid` 排序。若需要还原原始执行顺序，配置唯一的排序键，如 `order_by = ["event_time", "sequence_number"]`。视图需提供自己的排序列。每条执行记录独立回放，支持换行、中文和重复记录。SQL 列为 NULL、空字符串或含 NUL 字节时，控制端会报告输入行并停止回放。二进制绑定参数可以包含零字节。
 
 回放 sqllog2db 原始 Parquet 时，保留 `sql`、`tag`、`ep`、`sess_id`、`trx_id`、`statement` 和无标签的 `PARAMS(SEQNO, TYPE, DATA)` 记录。控制端按源顺序更新同一 EP、会话、事务和语句的绑定，执行器通过驱动绑定 `?` 或 `:1`、`:2` 等占位符。同一关联键下连续多条 PARAMS 对应一条批量执行记录时，按顺序执行每组参数，保留重复组，并分别统计执行记录数和实际执行次数。多个原始日志分别导出并导入同一张表时，在导入阶段保留原始日志标识列，并设置 `source.file_column`，避免不同文件重用会话和语句编号时串用参数。单文件默认无需配置。
 
@@ -64,7 +64,7 @@ dm playback --config replay.toml
 | --- | --- | --- |
 | `jdbc` | `driver_path` 指向 JAR，`runtime` 可指定 java。旧 JAR 可用 `provider_type` 指定 JDBC 驱动类 | JDBC URL，支持独立的 `user_env`、`password_env` |
 | `python` | `runtime` 指向虚拟环境的 python，`module` 默认 dmPython。可用 `driver_path` 指定模块所在目录 | JSON 对象，键值原样传给 `connect(**options)` |
-| `nodejs` | `driver_path` 指向安装驱动的 npm 项目目录或驱动入口文件，`module` 默认 dmdb。纯 ESM 包可直接指定入口文件 | JSON 对象，传给 `getConnection(options)` |
+| `nodejs` | `driver_path` 指向安装驱动的 npm 项目目录或驱动入口文件，`module` 默认 dmdb。CommonJS 包按项目解析，纯 ESM 包可直接指定入口文件 | JSON 对象，传给 `getConnection(options)` |
 | `csharp` | `runner_path` 指向构建的 Playback.dll；`driver_path` 指向 provider DLL，`provider_type` 指定其 DbConnection 类型；`runtime` 可指定 dotnet | ADO.NET 连接串 |
 | `go` | `runner_path` 指向 Go 执行器，`driver_path` 指向与其匹配的 Go 插件 | 达梦 Go 驱动 DSN |
 | `odbc` | `runner_path` 指向 C 程序 playback-odbc。用 `driver_path` 指定驱动文件或用 `dsn` 指定已注册的数据源 | 其余 ODBC 连接属性，如 `UID=...;PWD=...`。若选择字段均省略，提供完整 ODBC 连接串 |
@@ -113,14 +113,21 @@ Rust 控制端使用 clap 解析命令行，Tokio 管理 DuckDB 和执行器子�
 | --- | --- |
 | CLI 参数、插件元数据 | `src/cli.rs` |
 | TOML 字段和相对路径 | `src/config.rs` |
-| DuckDB 排序、读取、输入校验 | `src/source.rs` |
-| 回放顺序和已确认计数 | `src/replay.rs` |
-| 执行器启动命令、环境变量、会话协议 | `src/executor/{launch,environment,session}.rs` |
-| 业务驱动的加载与调用 | `executors/<interface>/` |
+| 输入记录、源会话标识和报告位置 | `src/record.rs` |
+| DuckDB 只读查询、排序和子进程 | `src/source/duckdb.rs` |
+| 输入校验、PARAMS 与执行记录的关联 | `src/source.rs`、`src/bindings.rs` |
+| 参数解析、SQL 占位符与事务识别、请求编码 | `src/bindings/{params,sql,frame}.rs` |
+| 离线预检统计、实际回放和逐组确认 | `src/check.rs`、`src/replay.rs` |
+| 预检和回放的 JSONL 事件 | `src/report.rs` |
+| 会话复用、超时和执行器协议 | `src/executor/{mod,session}.rs` |
+| 执行器启动命令和环境变量 | `src/executor/{launch,environment}.rs` |
+| 业务驱动的加载与调用 | `executors/<interface>/`，DPI 与 ODBC 共用 `executors/native/` |
+
+预检和回放通过同一个输入流关联参数并校验批次。预检只统计每条记录的参数组数。回放根据目标接口逐组编码请求，收到一次 `OK` 才增加一次执行计数，整批确认后才增加一条记录。每个目标连接单独跟踪事务模式。
 
 新增接口时，在 `executors/<interface>/` 实现驱动加载和执行循环。在 `config::Interface` 中注册配置值后，`--list-interfaces` 会自动列出它。在 `launch.rs` 的枚举匹配中配置启动方式；特殊连接参数集中放入 `environment.rs`。
 
-执行器连接成功后向 stdout 写一行 `READY <驱动信息>`。新版执行器接受可选模式前缀 `A:`（自动提交）、`M:`（手动事务）、`C:`（提交）、`R:`（回滚）。使用事务标识时，请将外部执行器与控制器一起更新。前缀后的首字段是十六进制编码的 UTF-8 SQL，后续字段以制表符分隔，按驱动的位置顺序绑定。`S` 加 UTF-8 十六进制表示字符串，`B` 加十六进制表示字节，`N` 表示 SQL NULL。无参数时只有首字段。执行成功后写一行 `OK` 并刷新输出。错误诊断写入 stderr 并以非零状态退出；正常读到 EOF 后释放连接。接入后，在 `tests/executor.rs` 验证配置分派，在 `tests/coverage/` 加入执行器的回放与覆盖率检查。
+执行器连接成功后向 stdout 写一行 `READY <驱动信息>`。新版执行器接受可选模式前缀 `A:`（自动提交）、`M:`（手动事务）、`C:`（提交）、`R:`（回滚）。使用事务标识时，请将外部执行器与控制器一起更新。前缀后的首字段是十六进制编码的 UTF-8 SQL，后续字段以制表符分隔，按驱动的位置顺序绑定。`S` 加 UTF-8 十六进制表示字符串，`B` 加十六进制表示字节，`N` 表示 SQL NULL。无参数时只有首字段。执行器先解码 SQL 和全部参数，再切换事务模式，避免错误的参数帧触发自动提交。执行成功后写一行 `OK` 并刷新输出。错误诊断写入 stderr 并以非零状态退出；正常读到 EOF 后释放连接。接入后，在 `tests/executor.rs` 验证配置分派，在 `tests/coverage/` 加入执行器的回放与覆盖率检查。
 
 ## 开发验证
 

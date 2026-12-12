@@ -9,6 +9,8 @@ sql_column = "sql"
 # order_by = ["sequence_number"]
 
 [executor]
+# The interface selects the driver. --check skips driver and runner lookup.
+# Relative paths start at this file's directory. A bare runtime uses PATH.
 interface = "jdbc"
 driver_path = "./drivers/DmJdbcDriver.jar"
 
