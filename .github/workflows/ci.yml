@@ -22,10 +22,17 @@ jobs:
           echo 'b676268be4d39e4e41a904442c9796c9914e645cc085c7505f048f2c992b5eca  cli.tar.gz' | sha256sum -c -
           tar -xzf cli.tar.gz
           dirname "$(find "$PWD" -type f -name duckdb -print -quit)" >> "$GITHUB_PATH"
-      - name: Format, lint and test
+      - name: Prepare stable Rust
         run: |
           rustup update stable --no-self-update
           rustup component add --toolchain stable rustfmt clippy llvm-tools-preview
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: llvm-cov-0.8.7
+          cmd-format: rustup run stable {0}
+      - name: Format, lint and test
+        run: |
           cargo +stable fmt --check
           cargo +stable clippy --locked --all-targets -- -D warnings
           cargo +stable install --locked cargo-llvm-cov --version 0.8.7
