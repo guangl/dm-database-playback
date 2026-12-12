@@ -52,3 +52,5 @@ WHERE (tag IN ('SEL', 'INS', 'UPD', 'DEL', 'DDL') AND exec_id IS NOT NULL)
 ```
 
 将 `source.table` 设置为 `replay_events`，设置 `order_by = ["seq"]` 和 `replay.session_mode = "source"` 后先运行 `--check`。默认的 `omitted_lob = "empty"` 将省略的二进制大字段绑定为零字节、字符大字段绑定为空字符串；明确记录的 NULL、十六进制字节及文本保留原值。要清点省略位置，将 `source.omitted_lob` 设为 `"error"`，运行 `--check --report check.jsonl`。报告记录 PARAMS 的源排序键、从 0 开始的 SEQNO 和类型，以及下游执行组引用的输入行号。报错参数组会阻止依赖它的执行通过预检。
+
+完整预检会逐行报告 SQL 或标签的类型错误、空白 SQL、排序键冲突和参数错误。排序键包含 NaN 或 Infinity 等无法用 JSON 表示的值时，报告将 `sort_key` 记为 `null`，可按 `input_row` 定位。同一批次中，`unavailable_groups` 的每一项依次给出从 1 开始的执行组号和出错的 PARAMS 输入行号。预检遇到非法占位符时会结束当前批次，后续新参数从下一批开始统计。最后一行 `check_finished` 包含有效记录数、有效执行次数和错误总数。DuckDB 查询失败或中途退出时，请先排查源库和命令行错误，再重新生成报告。

@@ -48,6 +48,13 @@ nodejs)
     export PLAYBACK_DRIVER="$PWD/tests/coverage/node-driver.cjs" PLAYBACK_CONNECTION='{}'
     export NODE_V8_COVERAGE="$out/v8"
     "${protocol[@]}" node executors/nodejs/worker.mjs
+    # A package directory must use its require entry, even with a distinct default export.
+    mkdir -p "$out/node_modules/dmdb"
+    cp "$PLAYBACK_DRIVER" "$out/node_modules/dmdb/index.js"
+    echo 'exports.default = {};' >> "$out/node_modules/dmdb/index.js"
+    PLAYBACK_DRIVER="$out" "${protocol[@]}" node executors/nodejs/worker.mjs
+    echo "export {default} from '$(pwd)/tests/coverage/node-driver.cjs';" > "$out/driver.mjs"
+    PLAYBACK_DRIVER="$out/driver.mjs" "${protocol[@]}" node executors/nodejs/worker.mjs
     npx --yes c8@10.1.3 report --reports-dir "$out/node-report" --temp-directory "$NODE_V8_COVERAGE" --all --include='executors/nodejs/**' --check-coverage --lines 95
     ;;
 jdbc)
