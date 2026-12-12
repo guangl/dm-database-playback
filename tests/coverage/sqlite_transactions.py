@@ -36,6 +36,10 @@ def check_transactions(command, interface, env=None, **options):
                 ("", "begin"),
                 ("", "insert into t values(5)"),
                 ("R:", "rollback"),
+                ("M:", "/* trace */ with x(v) as (select 6) insert into t select v from x"),
+                ("R:", "rollback"),
+                ("", "with x(v) as (select 7) insert into t select v from x"),
+                ("R:", "rollback"),
             ])
         payload = "".join(mode + sql.encode().hex() + "\n" for mode, sql in actions)
         run(command, actions, {**(env or {}), "PLAYBACK_CONNECTION": target}, raw=payload)

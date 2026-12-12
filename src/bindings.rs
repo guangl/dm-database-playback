@@ -7,7 +7,7 @@ use std::{collections::HashMap, fmt::Write, ops::Range, rc::Rc};
 #[derive(Deserialize)]
 pub struct Record {
     pub sql: Option<String>,
-    pub tag: Option<String>,
+    pub tag: Option<serde_json::Value>,
     #[serde(flatten)]
     key: BindingKey,
 }
@@ -286,6 +286,7 @@ fn parse(sql: &str, policy: OmittedLob) -> Result<(Vec<Parameter>, usize)> {
 fn next_marker(
     sql: &str,
     cursor: &mut usize,
+    comment_crs: &mut Vec<usize>,
 ) -> Result<Option<(std::ops::Range<usize>, Option<usize>)>> {
     let bytes = sql.as_bytes();
     while *cursor < bytes.len() {
@@ -310,7 +311,10 @@ fn next_marker(
                 *cursor += rest
                     .iter()
                     .position(|&c| c == b'\n' || c == b'\r')
-                    .unwrap_or(rest.len())
+                    .unwrap_or(rest.len());
+                if bytes.get(*cursor) == Some(&b'\r') && bytes.get(*cursor + 1) != Some(&b'\n') {
+                    comment_crs.push(*cursor);
+                }
             }
             b'/' if rest.starts_with(b"/*") => {
                 *cursor += sql[start + 2..].find("*/").map_or(rest.len(), |n| n + 4)
@@ -483,14 +487,22 @@ impl Bindings {
             .context("invalid or null SQL")?;
         // Some drivers execute transaction SQL verbatim and only recognize LF
         // as a comment terminator. Keep the original verb and any savepoint.
-        if let Some((verb, rest)) = transaction_verb(&sql) {
+        let transaction = transaction_verb(&sql);
+        let is_transaction = transaction.is_some();
+        if let Some((verb, rest)) = transaction {
             let start = sql.len() - verb.len() - rest.len();
             if sql[..start].contains(['\r', '\u{feff}']) {
                 sql.drain(..start);
             }
         }
         let mut key = row.key;
-        if row.tag.as_deref().unwrap_or("").is_empty() && sql.trim_start().starts_with("PARAMS(") {
+        // Validate the tag here so a malformed PARAMS row still occupies its
+        // batch slot instead of letting the next execution reuse older values.
+        let tag = row
+            .tag
+            .as_ref()
+            .map_or(Ok(""), |v| v.as_str().context("expected a string tag"));
+        if matches!(tag, Ok("") | Err(_)) && sql.trim_start().starts_with("PARAMS(") {
             key.validate()?;
             let trx = key.trx_id.take().unwrap();
             let params = self
@@ -499,7 +511,7 @@ impl Bindings {
                 .or_default()
                 .entry(trx)
                 .or_default();
-            match parse(sql.trim(), self.omitted_lob) {
+            match tag.and_then(|_| parse(sql.trim(), self.omitted_lob)) {
                 Ok((group, omitted)) => {
                     self.empty_lob_values += omitted;
                     params.pending.push(Ok(group.into()));
@@ -511,11 +523,13 @@ impl Bindings {
             }
             return Ok(None);
         }
+        tag?;
         let mut cursor = 0;
+        let mut comment_crs = Vec::new();
         let mut markers = Vec::new();
         let mut numbered = None;
         let mut required = 0;
-        while let Some((range, ordinal)) = next_marker(&sql, &mut cursor)? {
+        while let Some((range, ordinal)) = next_marker(&sql, &mut cursor, &mut comment_crs)? {
             let colon = ordinal.is_some();
             ensure!(
                 numbered
@@ -526,6 +540,15 @@ impl Bindings {
             let index = ordinal.unwrap_or(markers.len());
             required = required.max(index + 1);
             markers.push((range, index));
+        }
+        // Preserve quoted identifiers and string contents. Only a bare CR
+        // ending a line comment can hide TO or the savepoint from an LF-only driver.
+        if is_transaction && !comment_crs.is_empty() {
+            let mut bytes = sql.into_bytes();
+            for offset in comment_crs {
+                bytes[offset] = b'\n';
+            }
+            sql = String::from_utf8(bytes)?;
         }
         let groups = if markers.is_empty() {
             vec![Rc::from([])]
@@ -627,7 +650,7 @@ mod tests {
         assert_eq!(decimal_size("1e38"), None);
         assert_eq!(decimal_size("--1"), None);
         assert!(
-            next_marker("select q'[it''s a ? :1]'", &mut 0)
+            next_marker("select q'[it''s a ? :1]'", &mut 0, &mut Vec::new())
                 .unwrap()
                 .is_none()
         );

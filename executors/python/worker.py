@@ -1,6 +1,7 @@
 import importlib
 import json
 import os
+import re
 from pathlib import Path
 import sys
 
@@ -18,7 +19,15 @@ conn = module.connect(**args)
 sqlite = sys.modules.get("sqlite3")
 is_sqlite = sqlite is not None and isinstance(conn, sqlite.Connection)
 modern_sqlite = is_sqlite and getattr(conn, "autocommit", -1) != -1
+legacy_manual = False
+sqlite_trivia = re.compile(r"[\s;\ufeff]+|--[^\n]*|/\*.*?\*/", re.S)
 identity = f"{name} {source} {getattr(module, '__version__', '')}"
+
+def explicit_begin(statement):
+    pos = 0
+    while match := sqlite_trivia.match(statement, pos):
+        pos = match.end()
+    return re.match(r"begin\b", statement[pos:pos + 6], re.I) is not None
 
 def parameter(field):
     if field == "N":
@@ -53,6 +62,7 @@ try:
                 elif hasattr(conn, "isolation_level") and not modern_sqlite:
                     # sqlite3 legacy transaction control, including Python < 3.12.
                     conn.isolation_level = None if auto else ""
+                    legacy_manual = is_sqlite and not auto
                 elif hasattr(conn, "autocommit"):
                     conn.autocommit = auto
                 else:
@@ -69,7 +79,12 @@ try:
             else:
                 conn.rollback()
         else:
-            execute(bytes.fromhex(sql).decode("utf-8"), tuple(map(parameter, fields)))
+            statement = bytes.fromhex(sql).decode("utf-8")
+            # Legacy sqlite3 only starts implicit transactions for plain DML.
+            # Start one for WITH and other statements too, preserving explicit BEGIN.
+            if legacy_manual and not conn.in_transaction and not explicit_begin(statement):
+                execute("BEGIN", ())
+            execute(statement, tuple(map(parameter, fields)))
         print("OK", flush=True)
 finally:
     conn.close()

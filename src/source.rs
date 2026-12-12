@@ -76,7 +76,7 @@ pub struct Location {
 }
 
 impl Location {
-    // Only reparse failed rows. A mistyped SQL or tag should not hide the
+    // Only reparse failed rows. A mistyped SQL field should not hide the
     // source coordinates, and a malformed line still has an input row number.
     fn from_invalid_row(input_row: u64, row: &str) -> Self {
         let mut value = serde_json::from_str::<serde_json::Value>(row).unwrap_or_default();
